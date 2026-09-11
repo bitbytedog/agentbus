@@ -1,0 +1,13 @@
+{
+  "name": "agentbus",
+  "version": "0.1.0",
+  "description": "A coordination bus for concurrent Claude Code sessions: shared resource leases, path claims, and a findings blackboard over a local SQLite file. Zero dependencies.",
+  "type": "module",
+  "bin": { "agentbus": "bin/agentbus" },
+  "exports": { ".": "./src/core.mjs" },
+  "engines": { "node": ">=22.5.0" },
+  "files": ["bin", "src", "README.md", "LICENSE"],
+  "scripts": { "test": "bash test/smoke.sh" },
+  "keywords": ["claude", "claude-code", "mcp", "agents", "coordination", "multi-agent", "sqlite"],
+  "license": "MIT"
+}

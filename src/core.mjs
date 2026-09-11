@@ -1,0 +1,362 @@
+import { execFileSync } from 'node:child_process';
+import { hostname } from 'node:os';
+import { createHash } from 'node:crypto';
+import { db, now } from './db.mjs';
+
+/* ---------- small helpers ---------- */
+
+export function parseDuration(v, dflt) {
+  if (v === undefined || v === null || v === '') return dflt;
+  if (typeof v === 'number') return Math.max(1, Math.floor(v));
+  const m = String(v).trim().match(/^(\d+)\s*([smhd])?$/i);
+  if (!m) return dflt;
+  const n = parseInt(m[1], 10);
+  const mult = { s: 1, m: 60, h: 3600, d: 86400 }[(m[2] || 's').toLowerCase()];
+  return Math.max(1, n * mult);
+}
+
+export function fmtDur(s) {
+  if (s === null || s === undefined) return '-';
+  if (s < 0) s = 0;
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) return `${(s / 3600).toFixed(1)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+const shortHash = (s) =>
+  createHash('sha256').update(s).digest('hex').slice(0, 4);
+
+/* ---------- identity ----------
+ * An agent is one Claude Code session. The MCP server runs as a direct child
+ * of that session, so its ppid IS the session. Hooks also run underneath the
+ * session, so they resolve identity by walking up the process tree until they
+ * hit a pid that has a registered agent row. No env vars, no cwd collisions.
+ */
+
+function ppidOf(pid) {
+  try {
+    const out = execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseInt(out.trim(), 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function pidAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+export function idForPid(pid) {
+  return 'a' + shortHash(`${hostname()}:${pid}`);
+}
+
+/** Identity for the MCP server: our parent is the Claude session.
+ *  AGENTBUS_AGENT_ID overrides it, for tests and for running the bus from a script. */
+export function selfIdFromServer() {
+  const pid = process.ppid;
+  // When the id is supplied explicitly the caller owns this agent's lifecycle,
+  // so we store no pid and liveness reaping does not apply to it.
+  if (process.env.AGENTBUS_AGENT_ID) return { id: process.env.AGENTBUS_AGENT_ID, pid: null };
+  return { id: idForPid(pid), pid };
+}
+
+/** Identity for a hook: walk ancestors until one is a registered agent. */
+export function resolveAgentByAncestry(maxDepth = 12) {
+  const d = db();
+  const stmt = d.prepare('SELECT * FROM agents WHERE pid = ? AND ended_at IS NULL');
+  let pid = process.ppid;
+  for (let i = 0; i < maxDepth && pid > 1; i++) {
+    const row = stmt.get(pid);
+    if (row) return row;
+    pid = ppidOf(pid);
+  }
+  return null;
+}
+
+/* ---------- agents ---------- */
+
+export function announce({ id, pid, ticket, branch, workdir, summary, label }) {
+  const d = db();
+  const t = now();
+  const existing = d.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+  const lbl = label || ticket || branch || (workdir || '').split('/').pop() || id;
+
+  if (existing) {
+    d.prepare(
+      `UPDATE agents SET pid=?, label=?, ticket=?, branch=?, workdir=?, summary=?,
+         status='active', last_seen=?, ended_at=NULL WHERE id=?`
+    ).run(pid ?? existing.pid, lbl, ticket ?? existing.ticket, branch ?? existing.branch,
+          workdir ?? existing.workdir, summary ?? existing.summary, t, id);
+  } else {
+    d.prepare(
+      `INSERT INTO agents (id,pid,label,ticket,branch,workdir,summary,status,started_at,last_seen)
+       VALUES (?,?,?,?,?,?,?,'active',?,?)`
+    ).run(id, pid ?? null, lbl, ticket ?? null, branch ?? null, workdir ?? null,
+          summary ?? null, t, t);
+    logEvent(id, 'announce', ticket || branch || '');
+  }
+  return d.prepare('SELECT * FROM agents WHERE id = ?').get(id);
+}
+
+export function heartbeat(id, status) {
+  const d = db();
+  if (status) d.prepare('UPDATE agents SET last_seen=?, status=? WHERE id=?').run(now(), status, id);
+  else d.prepare('UPDATE agents SET last_seen=? WHERE id=?').run(now(), id);
+}
+
+/** Agents are "live" if seen recently AND their process still exists. */
+export function roster({ staleAfter = 900 } = {}) {
+  const d = db();
+  const t = now();
+  const rows = d.prepare('SELECT * FROM agents WHERE ended_at IS NULL ORDER BY started_at').all();
+  const live = [];
+  for (const r of rows) {
+    // A running session is never reaped for idleness - it may simply be waiting
+    // on a human. Only a dead process, or an unattributed agent gone quiet for a
+    // long time, gets its leases released.
+    if (r.pid) {
+      if (!pidAlive(r.pid)) { endAgent(r.id, 'process gone'); continue; }
+    } else if (t - r.last_seen > staleAfter * 4) {
+      endAgent(r.id, 'stale'); continue;
+    }
+    live.push({ ...r, idle: t - r.last_seen, stale: t - r.last_seen > staleAfter });
+  }
+  return live;
+}
+
+export function endAgent(id, reason = 'ended') {
+  const d = db();
+  d.prepare('UPDATE agents SET ended_at=?, status=? WHERE id=?').run(now(), reason, id);
+  const released = d.prepare('SELECT resource FROM leases WHERE agent_id=?').all(id).map(r => r.resource);
+  d.prepare('DELETE FROM leases WHERE agent_id=?').run(id);
+  d.prepare('DELETE FROM waiters WHERE agent_id=?').run(id);
+  d.prepare('DELETE FROM claims WHERE agent_id=?').run(id);
+  if (released.length) logEvent(id, 'auto-release', released.join(' '));
+  return released;
+}
+
+/* ---------- resources & leases ----------
+ * Resources are hierarchical paths: "lab/bench-3", "k8s/staging", "db/migrations".
+ * Holding a parent locks the whole subtree — "lab" blocks "lab/bench-3".
+ */
+
+export function normResource(r) {
+  return String(r || '').trim().replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/').toLowerCase();
+}
+
+export function resourceConflicts(a, b) {
+  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+}
+
+export function liveLeases() {
+  return db().prepare('SELECT * FROM leases WHERE expires_at > ? ORDER BY acquired_at').all(now());
+}
+
+export function acquire({ agentId, resource, ttl, mode = 'exclusive', purpose }) {
+  const d = db();
+  const t = now();
+  const res = normResource(resource);
+  if (!res) throw new Error('resource is required');
+  if (!['exclusive', 'shared'].includes(mode)) throw new Error(`mode must be exclusive|shared`);
+
+  const blockers = liveLeases().filter(
+    (l) =>
+      l.agent_id !== agentId &&
+      resourceConflicts(res, l.resource) &&
+      !(mode === 'shared' && l.mode === 'shared')
+  );
+
+  if (blockers.length) {
+    d.prepare(
+      `INSERT INTO waiters (resource,agent_id,mode,purpose,queued_at,expires_at)
+       VALUES (?,?,?,?,?,?)
+       ON CONFLICT(resource,agent_id) DO UPDATE SET expires_at=excluded.expires_at, mode=excluded.mode`
+    ).run(res, agentId, mode, purpose ?? null, t, t + 900);
+
+    return {
+      granted: false,
+      resource: res,
+      blockers: blockers.map((b) => ({
+        resource: b.resource,
+        holder: b.agent_id,
+        holder_label: labelOf(b.agent_id),
+        mode: b.mode,
+        purpose: b.purpose,
+        expires_in: b.expires_at - t,
+      })),
+      also_waiting: waitersFor(res).filter((w) => w.agent_id !== agentId).length,
+    };
+  }
+
+  const secs = parseDuration(ttl, 1800);
+  d.prepare('DELETE FROM waiters WHERE agent_id=? AND resource=?').run(agentId, res);
+  const prior = d.prepare('SELECT 1 FROM leases WHERE resource=? AND agent_id=?').get(res, agentId);
+  d.prepare(
+    `INSERT INTO leases (resource,agent_id,mode,purpose,acquired_at,expires_at)
+     VALUES (?,?,?,?,?,?)
+     ON CONFLICT(resource,agent_id) DO UPDATE SET
+       mode=excluded.mode, purpose=excluded.purpose, expires_at=excluded.expires_at`
+  ).run(res, agentId, mode, purpose ?? null, t, t + secs);
+
+  if (!prior) logEvent(agentId, 'acquire', `${res} ${mode} ${fmtDur(secs)}`);
+  return { granted: true, resource: res, mode, expires_in: secs, renewed: !!prior };
+}
+
+export function release({ agentId, resource }) {
+  const d = db();
+  if (resource === '*' || resource === undefined || resource === null) {
+    const all = d.prepare('SELECT resource FROM leases WHERE agent_id=?').all(agentId).map(r => r.resource);
+    d.prepare('DELETE FROM leases WHERE agent_id=?').run(agentId);
+    if (all.length) logEvent(agentId, 'release', all.join(' '));
+    return all;
+  }
+  const res = normResource(resource);
+  const had = d.prepare('SELECT 1 FROM leases WHERE resource=? AND agent_id=?').get(res, agentId);
+  d.prepare('DELETE FROM leases WHERE resource=? AND agent_id=?').run(res, agentId);
+  if (had) logEvent(agentId, 'release', res);
+  return had ? [res] : [];
+}
+
+export function waitersFor(res) {
+  const t = now();
+  return db()
+    .prepare('SELECT * FROM waiters WHERE expires_at > ? ORDER BY queued_at').all(t)
+    .filter((w) => resourceConflicts(res, w.resource));
+}
+
+/** Who, if anyone, blocks this agent from touching `resource`. */
+export function blockedBy(agentId, resource) {
+  const res = normResource(resource);
+  const t = now();
+  return liveLeases()
+    .filter((l) => l.agent_id !== agentId && resourceConflicts(res, l.resource))
+    .map((l) => ({ ...l, expires_in: l.expires_at - t, holder_label: labelOf(l.agent_id) }));
+}
+
+export function labelOf(agentId) {
+  const r = db().prepare('SELECT label, ticket FROM agents WHERE id=?').get(agentId);
+  return r ? r.label || r.ticket || agentId : agentId;
+}
+
+/* ---------- path claims ---------- */
+
+export function globToRegex(glob) {
+  let re = '';
+  const g = String(glob);
+  for (let i = 0; i < g.length; i++) {
+    const c = g[i];
+    if (c === '*') {
+      if (g[i + 1] === '*') {
+        // "**/" matches zero or more path segments
+        if (g[i + 2] === '/') { re += '(?:.*/)?'; i += 2; } else { re += '.*'; i += 1; }
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else if ('.+^${}()|[]\\'.includes(c)) re += '\\' + c;
+    else re += c;
+  }
+  return new RegExp('^' + re + '$');
+}
+
+const literalPrefix = (glob) => String(glob).split(/[*?]/)[0].replace(/[^/]*$/, '');
+
+export function liveClaims() {
+  return db().prepare('SELECT * FROM claims WHERE expires_at > ?').all(now());
+}
+
+export function claimPaths({ agentId, globs, ttl, purpose }) {
+  const d = db();
+  const t = now();
+  const secs = parseDuration(ttl, 7200);
+  const list = (Array.isArray(globs) ? globs : [globs]).map((g) => String(g).trim()).filter(Boolean);
+  if (!list.length) throw new Error('globs is required');
+
+  const others = liveClaims().filter((c) => c.agent_id !== agentId);
+  const conflicts = [];
+  for (const g of list) {
+    for (const o of others) {
+      const a = literalPrefix(g), b = literalPrefix(o.glob);
+      const overlap =
+        globToRegex(g).test(o.glob) || globToRegex(o.glob).test(g) ||
+        (a && b && (a.startsWith(b) || b.startsWith(a)));
+      if (overlap) conflicts.push({ glob: g, their_glob: o.glob, holder: o.agent_id, holder_label: labelOf(o.agent_id), expires_in: o.expires_at - t });
+    }
+  }
+
+  for (const g of list) {
+    d.prepare(
+      `INSERT INTO claims (agent_id,glob,purpose,claimed_at,expires_at) VALUES (?,?,?,?,?)
+       ON CONFLICT(agent_id,glob) DO UPDATE SET expires_at=excluded.expires_at, purpose=excluded.purpose`
+    ).run(agentId, g, purpose ?? null, t, t + secs);
+  }
+  logEvent(agentId, 'claim', list.join(' '));
+  return { claimed: list, expires_in: secs, conflicts };
+}
+
+/** Which live claim (if any) held by someone else covers this concrete path. */
+export function claimOwners(agentId, relPath) {
+  const t = now();
+  return liveClaims()
+    .filter((c) => c.agent_id !== agentId && globToRegex(c.glob).test(relPath))
+    .map((c) => ({ ...c, holder_label: labelOf(c.agent_id), expires_in: c.expires_at - t }));
+}
+
+/* ---------- findings ---------- */
+
+export function postFinding({ agentId, ticket, title, body, tags, severity = 'info', ttl }) {
+  if (!title) throw new Error('title is required');
+  if (!['info', 'warn', 'blocker'].includes(severity)) throw new Error('severity must be info|warn|blocker');
+  const secs = parseDuration(ttl, 21600); // 6h — stale infra findings are worse than none
+  const tagStr = (Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/))
+    .map((s) => String(s).trim().toLowerCase()).filter(Boolean).join(' ');
+  const t = now();
+  const r = db().prepare(
+    `INSERT INTO findings (agent_id,ticket,title,body,tags,severity,created_at,expires_at)
+     VALUES (?,?,?,?,?,?,?,?)`
+  ).run(agentId ?? null, ticket ?? null, title, body ?? null, tagStr, severity, t, t + secs);
+  logEvent(agentId, 'finding', title);
+  return { id: Number(r.lastInsertRowid), tags: tagStr, severity, expires_in: secs };
+}
+
+export function findings({ tags, query, severity, since, limit = 10 } = {}) {
+  const t = now();
+  let rows = db().prepare('SELECT * FROM findings WHERE expires_at > ? ORDER BY created_at DESC').all(t);
+  const want = (Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/))
+    .map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (want.length) rows = rows.filter((r) => want.some((w) => r.tags.split(' ').includes(w)));
+  if (severity) rows = rows.filter((r) => r.severity === severity);
+  if (since) { const cut = t - parseDuration(since, 86400); rows = rows.filter((r) => r.created_at >= cut); }
+  if (query) {
+    const q = String(query).toLowerCase();
+    rows = rows.filter((r) => (r.title + ' ' + (r.body || '') + ' ' + r.tags).toLowerCase().includes(q));
+  }
+  const order = { blocker: 0, warn: 1, info: 2 };
+  rows.sort((a, b) => (order[a.severity] - order[b.severity]) || (b.created_at - a.created_at));
+  return rows.slice(0, Math.max(1, Math.min(50, limit))).map((r) => ({ ...r, age: t - r.created_at }));
+}
+
+export function dropFinding(id) {
+  return db().prepare('DELETE FROM findings WHERE id=?').run(id).changes > 0;
+}
+
+/* ---------- events ---------- */
+
+export function logEvent(agentId, kind, detail) {
+  try {
+    db().prepare('INSERT INTO events (at,agent_id,kind,detail) VALUES (?,?,?,?)')
+      .run(now(), agentId ?? null, kind, detail ?? null);
+  } catch { /* never let the audit trail break a real operation */ }
+}
+
+export function recentEvents(limit = 20) {
+  return db().prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(Math.min(200, limit));
+}

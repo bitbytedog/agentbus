@@ -1,0 +1,202 @@
+# agentbus
+
+A coordination bus for the Claude Code sessions running on your machine — a
+D-Bus for agents.
+
+If you run many Claude instances at once, each on its own ticket, they will
+eventually collide: two sessions flashing the same lab bench, two `terraform
+apply`s racing, two agents editing the same module, or four agents
+independently rediscovering that staging is down.
+
+`agentbus` gives them a shared place to see each other, take advisory leases on
+shared infrastructure, claim the files they are editing, and leave findings for
+the rest of the fleet.
+
+**Zero dependencies.** One SQLite file, `node:sqlite` from the standard library,
+and a hand-rolled MCP stdio server. Nothing to install, nothing to compile, no
+daemon to supervise.
+
+```
+$ agentbus status
+AGENTS
+ a6744 AB-1423 (feature/AB-1423-auth) idle 2m - refactoring token refresh
+ a9f01 AB-1501 (fix/lab-harness)      idle 12s - reflashing bench 3
+ a221c AB-1388 (main)                 idle 41m STALE - waiting on review
+
+LEASES
+ lab/bench-3   [exclusive] AB-1501 exp 18m - reflashing after firmware bump
+ k8s/staging   [exclusive] AB-1423 exp 4m  - smoke testing token refresh
+ db/replica    [shared]    AB-1388 exp 1.2h
+
+PATH CLAIMS
+ src/auth/**   AB-1423 exp 1.4h
+ tools/lab/**  AB-1501 exp 40m
+
+FINDINGS
+!!#31 staging redis is OOMing  [staging redis] 22m ago (AB-1501)
+    Restart is queued with infra. Test failures against staging are not your bug.
+! #29 flaky: TestTokenRotation fails 1-in-5 on CI  [ci flaky-test] 1.4h ago
+```
+
+## How it works
+
+Each Claude session spawns its own copy of the MCP server over stdio. They share
+state through one SQLite file at `~/.claude/agentbus/bus.db` in WAL mode, which
+is exactly the workload WAL is for: many short writes from independent processes
+on one box.
+
+There is no daemon and no background reaper. **Every lease carries a TTL and
+expiry is evaluated lazily on read**, so a crashed agent's lock evaporates on its
+own. That property matters more than anything else here — when you have a dozen
+sessions dying at random, a lock that outlives its holder is the failure that
+actually hurts.
+
+Identity needs no configuration. The MCP server runs as a direct child of its
+Claude session, so its parent pid *is* the session. Hooks resolve the same
+identity by walking up the process tree. No env vars, no session-id plumbing, no
+collisions when two sessions share a working directory.
+
+## Install
+
+Requires Node 22.5+ (for `node:sqlite`); Node 24+ recommended.
+
+```bash
+git clone https://github.com/bitbytedog/agentbus.git
+cd agentbus
+./bin/agentbus install          # patches ~/.claude/settings.json, backs it up first
+./bin/agentbus doctor           # confirm
+```
+
+Then restart your Claude sessions. To see what it would write without touching
+anything: `./bin/agentbus install --print`. To reverse it: `./bin/agentbus uninstall`.
+
+Finally, append [`AGENTS.md`](AGENTS.md) to your `CLAUDE.md` so each session
+knows the protocol.
+
+## The tools agents get
+
+| Tool | Purpose |
+|---|---|
+| `announce` | Register this session: ticket, branch, one-line summary |
+| `status` | Roster, leases, path claims and blocker findings in one call |
+| `roster` | Who else is running and what they are on |
+| `acquire` | Take an advisory lease on a shared resource |
+| `renew` / `release` | Extend it, or hand it back |
+| `claim_paths` | Claim the files you are about to edit, with overlap warnings |
+| `post_finding` | Tell the fleet something it needs to know |
+| `findings` | Read what others have learned |
+
+### Resources are hierarchical
+
+`lab/bench-3`, `k8s/staging`, `db/migrations`, `ci/pipeline`. Holding a parent
+locks the whole subtree, so a lease on `lab` blocks `lab/bench-3`, while
+`lab/bench-3` and `lab/bench-4` are independent. `shared` mode lets read-only
+users coexist; `exclusive` (the default) excludes everyone.
+
+### `acquire` never blocks
+
+A blocking wait parks an agent that is burning context doing nothing. A
+contended `acquire` returns immediately, naming the holder, their stated
+purpose, and when the lease expires — so the agent can go do something else and
+come back. The queue is advisory: it tells a holder that others are waiting, but
+it does not impose FIFO ordering. Barging is allowed by design, because strict
+fairness lets one idle queued agent starve everyone behind it.
+
+## Enforcement
+
+Agents follow a voluntary protocol for about twenty minutes and then get absorbed
+in the task. So the operations that can actually cause damage are enforced by
+hooks, which the harness runs whether or not Claude remembers to:
+
+- **`SessionStart`** — registers the session and injects the current fleet state
+  into its context, so it starts out knowing who else is running.
+- **`PreToolUse` on `Bash`** — commands matching a guard rule are blocked unless
+  the session holds the matching lease. The denial text tells Claude exactly
+  which resource to `acquire`, which is what teaches it the protocol.
+- **`PreToolUse` on `Edit`/`Write`** — blocked if the file falls inside another
+  agent's claimed paths.
+- **`SessionEnd`** — releases everything the session held.
+
+What a blocked agent sees:
+
+```
+[agentbus] BLOCKED: this command needs the shared resource "lab/bench-3",
+which another agent is using:
+  lab/bench-3 held by AB-1501 (a9f01), frees in ~18m - reflashing after firmware bump
+Do not run this now and do not try to work around it. Either work on something
+else and retry later, or call the agentbus "acquire" tool to join the queue.
+```
+
+Guard rules live in `~/.claude/agentbus/guard.json` and are yours to edit:
+
+```json
+{ "pattern": "terraform\\s+(apply|destroy)", "resource": "infra/terraform" },
+{ "pattern": "\\bkubectl\\b[^\\n]*(?:\\s-n|\\s--namespace)[=\\s]+(prod|staging)\\b",
+  "resource": "k8s/{1}" }
+```
+
+`{1}` interpolates a capture group, so one rule covers `k8s/prod` and
+`k8s/staging` separately. Ships with defaults for terraform, kubectl, helm,
+`ssh lab-*`, docker compose, database migrations and CI triggers. Run
+`agentbus doctor` to see the active set.
+
+Hooks **fail open**: an unregistered session, a missing database or an
+unparseable `guard.json` never blocks a command. A coordination tool that can
+wedge your whole fleet is worse than no coordination tool.
+
+## CLI
+
+The same bus from your own terminal, outside any session:
+
+```bash
+agentbus status                 # snapshot
+agentbus watch                  # live-refreshing dashboard
+agentbus leases
+agentbus findings --severity blocker
+agentbus acquire lab/bench-3 --ttl 45m --purpose "firmware bringup"
+agentbus release lab/bench-3
+agentbus post "staging redis OOMing" --severity blocker --tags staging,redis --ttl 2h
+agentbus events                 # audit trail of who took what, when
+agentbus gc                     # reap expired rows and dead agents
+```
+
+Run from a plain terminal you act as `human`, which is useful when you need to
+take a bench away from the fleet for a while.
+
+## Deliberate non-goals
+
+No consensus, no priority inheritance, no deadlock detection, no cross-machine
+support. One machine, one file, advisory locks, TTLs everywhere. Coordinating
+agents across machines is a genuinely different system with a real database
+behind it, and pretending otherwise here would buy complexity with no payoff.
+
+Leases are **advisory**. An agent that ignores the protocol and is not covered by
+a guard rule will do whatever it likes. The hooks exist precisely because
+advisory locks alone are not enough for the operations that hurt.
+
+## Testing
+
+```bash
+npm test
+```
+
+63 assertions driving the real JSON-RPC protocol over stdio and the real hook
+entrypoints, with multiple simulated agents contending over leases, subtree
+locking, shared mode, TTL expiry, path-claim overlap, guard-rule matching, hook
+blocking, and twelve concurrent server processes writing at once.
+
+## Layout
+
+```
+bin/agentbus     CLI entrypoint and MCP launcher
+src/db.mjs       schema, WAL setup
+src/core.mjs     leases, claims, findings, identity
+src/mcp.mjs      MCP stdio server (JSON-RPC, no deps)
+src/cli.mjs      commands, hook handlers, guard rules, installer
+src/fmt.mjs      terse output — every line lands in some agent's context
+test/smoke.sh    end-to-end suite
+```
+
+## License
+
+MIT
