@@ -7,7 +7,7 @@
   "exports": { ".": "./src/core.mjs" },
   "engines": { "node": ">=22.5.0" },
   "files": ["bin", "src", "README.md", "LICENSE"],
-  "scripts": { "test": "bash test/smoke.sh" },
+  "scripts": { "test": "bash test/smoke.sh && bash test/relevance.sh" },
   "keywords": ["claude", "claude-code", "mcp", "agents", "coordination", "multi-agent", "sqlite"],
   "license": "MIT"
 }

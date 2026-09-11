@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 CREATE INDEX IF NOT EXISTS findings_exp ON findings(expires_at);
 
+CREATE TABLE IF NOT EXISTS nudges (
+  agent_id       TEXT NOT NULL,
+  about_agent_id TEXT NOT NULL,
+  at             INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, about_agent_id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
   at        INTEGER NOT NULL,

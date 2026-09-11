@@ -141,6 +141,7 @@ export function endAgent(id, reason = 'ended') {
   d.prepare('DELETE FROM leases WHERE agent_id=?').run(id);
   d.prepare('DELETE FROM waiters WHERE agent_id=?').run(id);
   d.prepare('DELETE FROM claims WHERE agent_id=?').run(id);
+  d.prepare('DELETE FROM nudges WHERE agent_id=? OR about_agent_id=?').run(id, id);
   if (released.length) logEvent(id, 'auto-release', released.join(' '));
   return released;
 }
@@ -346,6 +347,27 @@ export function findings({ tags, query, severity, since, limit = 10 } = {}) {
 
 export function dropFinding(id) {
   return db().prepare('DELETE FROM findings WHERE id=?').run(id).changes > 0;
+}
+
+/* ---------- nudge cooldown ----------
+ * Warning once is helpful; warning on every prompt is nagging, and an agent
+ * that nags gets ignored. One nudge per (session, other agent) per cooldown.
+ */
+
+export function shouldNudge(agentId, aboutId, cooldown = 1800) {
+  const row = db().prepare('SELECT at FROM nudges WHERE agent_id=? AND about_agent_id=?').get(agentId, aboutId);
+  return !row || now() - row.at > cooldown;
+}
+
+export function recordNudge(agentId, aboutId) {
+  db().prepare(
+    `INSERT INTO nudges (agent_id,about_agent_id,at) VALUES (?,?,?)
+     ON CONFLICT(agent_id,about_agent_id) DO UPDATE SET at=excluded.at`
+  ).run(agentId, aboutId, now());
+}
+
+export function clearNudges(agentId) {
+  db().prepare('DELETE FROM nudges WHERE agent_id=?').run(agentId);
 }
 
 /* ---------- events ---------- */

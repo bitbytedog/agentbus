@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import * as core from './core.mjs';
 import { db, now, BUS_HOME, DB_PATH } from './db.mjs';
 import { fmtRoster, fmtLeases, fmtFindings } from './fmt.mjs';
+import { whoseTask, explainReasons } from './relevance.mjs';
 
 const out = (s) => process.stdout.write(s + '\n');
 const die = (s, code = 1) => { process.stderr.write(s + '\n'); process.exit(code); };
@@ -27,6 +28,16 @@ const DEFAULT_GUARD = {
     { pattern: '\\b(?:alembic|flyway|liquibase)\\b|\\bmigrate\\s+(?:up|down)\\b|\\b(?:rails|php artisan)\\s+(?:db:)?migrate\\b', resource: 'db/migrations', enabled: true },
     { pattern: '\\baz\\s+pipelines\\s+run\\b|\\bgh\\s+workflow\\s+run\\b', resource: 'ci/pipeline', enabled: true },
   ],
+  nudge: {
+    _comment:
+      'Warn when a prompt looks like it was meant for a different Claude session. ' +
+      'minScore: absolute floor. ratio: how much better the other session must score than this one. ' +
+      'cooldown: seconds before re-warning about the same agent.',
+    enabled: true,
+    minScore: 4,
+    ratio: 2.0,
+    cooldown: 1800,
+  },
 };
 
 function loadGuard() {
@@ -182,6 +193,51 @@ function hookPreTool() {
   process.exit(0);
 }
 
+/* Did this prompt land in the wrong session? Never blocks - it adds context
+ * telling Claude to check with the user first. A false positive costs one short
+ * question; a false negative costs an agent confidently answering about work it
+ * cannot see. */
+function hookUserPrompt() {
+  const input = readStdin();
+  const cfg = loadGuard().nudge || {};
+  if (cfg.enabled === false) process.exit(0);
+
+  const a = hookAgent(input);
+  if (!a) process.exit(0);
+
+  let hit;
+  try {
+    hit = whoseTask(input.prompt || '', a.id, {
+      minScore: cfg.minScore ?? 4,
+      ratio: cfg.ratio ?? 2.0,
+    });
+  } catch { process.exit(0); }
+  if (!hit) process.exit(0);
+  if (!core.shouldNudge(a.id, hit.agent.id, cfg.cooldown ?? 1800)) process.exit(0);
+  core.recordNudge(a.id, hit.agent.id);
+
+  const o = hit.agent;
+  const where = [o.branch && `branch ${o.branch}`, o.workdir && `in ${o.workdir}`]
+    .filter(Boolean).join(' ');
+
+  // UserPromptSubmit stdout is injected into the session's context.
+  out(
+    `[agentbus] This prompt may have been meant for a different Claude session.\n` +
+    `Another session, ${o.label}${o.ticket && o.ticket !== o.label ? ` (${o.ticket})` : ''}, ` +
+    `is actively working on this${o.summary ? `: ${o.summary}` : ''}.` +
+    `${where ? ` It is on ${where}.` : ''}\n` +
+    `Matched on ${explainReasons(hit.reasons)}.\n` +
+    `That session has context on this work that you do not, and it may have ` +
+    `uncommitted changes in flight.\n` +
+    `Before answering, ask the user in ONE short sentence whether they meant this ` +
+    `session or that one. If they say to carry on, answer normally - and do not ` +
+    `raise this again for the rest of the session. Do not refuse, and do not ` +
+    `restate this notice.`
+  );
+  core.logEvent(a.id, 'nudge', `-> ${o.id} (${hit.score} vs self ${hit.selfScore})`);
+  process.exit(0);
+}
+
 function hookSessionEnd() {
   const input = readStdin();
   const a = hookAgent(input);
@@ -264,6 +320,7 @@ const settingsBlock = (binPath) => ({
   mcpServers: { agentbus: { command: binPath, args: ['serve'] } },
   hooks: {
     SessionStart: [{ hooks: [{ type: 'command', command: `${binPath} hook session-start` }] }],
+    UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${binPath} hook user-prompt` }] }],
     PreToolUse: [{ matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: `${binPath} hook pre-tool` }] }],
     SessionEnd: [{ hooks: [{ type: 'command', command: `${binPath} hook session-end` }] }],
   },
@@ -328,8 +385,10 @@ const USAGE = `agentbus - a coordination bus for concurrent Claude Code sessions
   agentbus release <resource|*>
   agentbus post <title> [--body "..."] [--tags a,b] [--severity info|warn|blocker] [--ttl 6h]
   agentbus drop <finding-id>
+  agentbus nudges --clear            reset "wrong session?" warnings for this session
   agentbus events [--limit 20]
-  agentbus hook <session-start|pre-tool|session-end>   (reads hook JSON on stdin)
+  agentbus whose "<text>"            which session is this prompt really about?
+  agentbus hook <session-start|user-prompt|pre-tool|session-end>  (hook JSON on stdin)
   agentbus install [--print] [--settings PATH]
   agentbus uninstall [--settings PATH]
   agentbus doctor
@@ -357,6 +416,7 @@ export function main(argv) {
     case 'hook':
       if (pos[0] === 'session-start') return hookSessionStart();
       if (pos[0] === 'pre-tool') return hookPreTool();
+      if (pos[0] === 'user-prompt') return hookUserPrompt();
       if (pos[0] === 'session-end') return hookSessionEnd();
       process.exit(0); break;
     case 'status': return cmdStatus();
@@ -390,6 +450,25 @@ export function main(argv) {
       });
       return out(`Posted finding #${r.id} [${r.severity}] for ${core.fmtDur(r.expires_in)}`);
     }
+    case 'whose': {
+      if (!pos.length) die('usage: agentbus whose "<some text from your prompt>"');
+      const me = agentId();
+      const hit = whoseTask(pos.join(' '), me, {
+        minScore: parseFloat(flags.minScore) || undefined,
+        ratio: parseFloat(flags.ratio) || undefined,
+      });
+      if (!hit) return out(`No other session is a clearly better fit${me !== 'human' ? ' than this one' : ''}.`);
+      return out(
+        `Looks like ${hit.agent.label} (${hit.agent.id})` +
+        `${hit.agent.summary ? ` - ${hit.agent.summary}` : ''}\n` +
+        `  score ${hit.score} vs this session ${hit.selfScore}\n` +
+        `  matched on ${explainReasons(hit.reasons)}` +
+        (hit.runnerUp ? `\n  runner-up ${hit.runnerUp.agent.label} at ${Math.round(hit.runnerUp.score * 10) / 10}` : '')
+      );
+    }
+    case 'nudges':
+      if (flags.clear) { core.clearNudges(agentId()); return out('Cleared.'); }
+      return out('Use --clear to reset warnings for this session.');
     case 'drop': return out(core.dropFinding(parseInt(pos[0], 10)) ? 'Dropped.' : 'Not found.');
     case 'events':
       return out(core.recentEvents(parseInt(flags.limit, 10) || 20)

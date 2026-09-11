@@ -86,6 +86,8 @@ knows the protocol.
 | `post_finding` | Tell the fleet something it needs to know |
 | `findings` | Read what others have learned |
 
+Plus a `whose` CLI command for asking which session a piece of text is really about.
+
 ### Resources are hierarchical
 
 `lab/bench-3`, `k8s/staging`, `db/migrations`, `ci/pipeline`. Holding a parent
@@ -102,6 +104,68 @@ come back. The queue is advisory: it tells a holder that others are waiting, but
 it does not impose FIFO ordering. Barging is allowed by design, because strict
 fairness lets one idle queued agent starve everyone behind it.
 
+## "Did you mean to ask me?"
+
+A different failure, and a quieter one: you have six sessions open, you type a
+follow-up about *this* ticket into the window handling *that* one, and the agent
+helpfully answers — from context it does not have, about work in progress it
+cannot see.
+
+A `UserPromptSubmit` hook checks each prompt against what every other live
+session is doing. When another session is clearly the better fit, it injects a
+note telling Claude to ask you first:
+
+```
+[agentbus] This prompt may have been meant for a different Claude session.
+Another session, AB-1501, is actively working on this: reflashing bench 3 after
+the firmware bump. It is on branch fix/AB-1501-lab-harness in ~/projects/lab.
+Matched on a resource they hold (lab/bench-3); wording specific to their task
+(reflash, bench, firmware).
+Before answering, ask the user in ONE short sentence whether they meant this
+session or that one. If they say to carry on, answer normally.
+```
+
+It **never blocks** the prompt. A false positive costs you one short question; a
+false negative costs an agent confidently answering about work it cannot see.
+And it names the other session's branch and working directory, which is usually
+what you need to go find the right window.
+
+### Why it does not just match keywords
+
+The sessions most likely to be confused are the ones doing the most similar
+work — so they share nearly all of their vocabulary, and naive overlap fires
+constantly. Two things fix that.
+
+**Terms are weighted by inverse document frequency across the live fleet.** A
+word that appears in every agent's summary (`auth`, `test`, `refactor`)
+contributes nothing; a word unique to one agent carries full weight. The more
+similar your fleet's work becomes, the more aggressively the shared vocabulary
+cancels itself out, leaving only what actually distinguishes the sessions.
+
+**The judgement is relative, never absolute.** Another session has to score
+clearly higher than the one you actually typed into. If a prompt fits both, your
+choice of terminal is the tiebreak and the hook stays silent. If it fits two
+*other* sessions near-equally, it also stays silent — naming one of them would
+be worse than saying nothing.
+
+On top of that: explicit ticket ids, claimed file paths and held resource names
+are matched exactly and weighted heavily, since those are unambiguous; and a
+given session is warned about a given other session at most once per cooldown
+(30 minutes by default), because an agent that nags gets ignored. Reset with
+`agentbus nudges --clear`.
+
+You can inspect the heuristic directly rather than trusting it:
+
+```bash
+$ agentbus whose "did the bench 3 reflash finish?"
+Looks like AB-1501 (a9f01) - reflashing bench 3 after the firmware bump
+  score 8.4 vs this session 0
+  matched on a resource they hold (lab/bench-3); wording specific to their task (reflash, bench, firmware)
+```
+
+Tune or disable it in the `nudge` block of `~/.claude/agentbus/guard.json`
+(`enabled`, `minScore`, `ratio`, `cooldown`).
+
 ## Enforcement
 
 Agents follow a voluntary protocol for about twenty minutes and then get absorbed
@@ -115,6 +179,8 @@ hooks, which the harness runs whether or not Claude remembers to:
   which resource to `acquire`, which is what teaches it the protocol.
 - **`PreToolUse` on `Edit`/`Write`** — blocked if the file falls inside another
   agent's claimed paths.
+- **`UserPromptSubmit`** — flags a prompt that looks like it was meant for a
+  different session (above).
 - **`SessionEnd`** — releases everything the session held.
 
 What a blocked agent sees:
@@ -180,10 +246,20 @@ advisory locks alone are not enough for the operations that hurt.
 npm test
 ```
 
-63 assertions driving the real JSON-RPC protocol over stdio and the real hook
-entrypoints, with multiple simulated agents contending over leases, subtree
-locking, shared mode, TTL expiry, path-claim overlap, guard-rule matching, hook
-blocking, and twelve concurrent server processes writing at once.
+97 assertions across two suites, driving the real JSON-RPC protocol over stdio
+and the real hook entrypoints.
+
+`test/smoke.sh` (63) covers multiple simulated agents contending over leases,
+subtree locking, shared mode, TTL expiry, path-claim overlap, guard-rule
+matching, hook blocking, and twelve concurrent server processes writing at once.
+
+`test/relevance.sh` (34) is mostly about *not* firing. It stands up a fleet of
+deliberately similar sessions — two of them on near-identical `token-refresh`
+branches — and asserts silence for prompts that belong to the session you typed
+into, for generic follow-ups ("did that work?", "commit that"), for shared
+vocabulary ("is the auth service test suite passing?"), for pasted stack
+traces, and for genuinely ambiguous prompts where two other sessions fit
+equally well.
 
 ## Layout
 
@@ -193,6 +269,7 @@ src/db.mjs       schema, WAL setup
 src/core.mjs     leases, claims, findings, identity
 src/mcp.mjs      MCP stdio server (JSON-RPC, no deps)
 src/cli.mjs      commands, hook handlers, guard rules, installer
+src/relevance.mjs  IDF scoring for "was this prompt meant for someone else?"
 src/fmt.mjs      terse output — every line lands in some agent's context
 test/smoke.sh    end-to-end suite
 ```

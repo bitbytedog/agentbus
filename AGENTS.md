@@ -34,6 +34,12 @@ ticket. They share lab hardware, deploy targets, CI and databases. The
   waste another agent's time — broken staging, a misleading test failure, a
   required workaround. Set a TTL that matches how long it stays true.
 
+**If you are told a prompt may have been meant for another session**
+- Ask the user in one short sentence which session they meant. Do not refuse and
+  do not lecture. If they tell you to carry on, answer normally and drop it.
+- It is a guess, not a verdict — but the other session may have uncommitted work
+  in flight that you cannot see, so it is worth the one question.
+
 Some of this is enforced: commands touching guarded resources are blocked until
 you hold the lease, and edits inside another agent's claimed paths are blocked.
 A block is information, not an obstacle to route around.
