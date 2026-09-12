@@ -249,6 +249,22 @@ export function labelOf(agentId) {
   return r ? r.label || r.ticket || agentId : agentId;
 }
 
+/** Resource names the fleet has actually used, for suggesting the real name. */
+export function knownResources() {
+  const d = db();
+  const set = new Set(d.prepare('SELECT DISTINCT resource FROM leases').all().map((r) => r.resource));
+  const rows = d.prepare(
+    `SELECT detail FROM events WHERE kind IN ('acquire','release','auto-release')
+       AND detail IS NOT NULL ORDER BY id DESC LIMIT 500`
+  ).all();
+  for (const e of rows) {
+    for (const tok of String(e.detail).split(/\s+/)) {
+      if (/^[a-z0-9][\w.-]*(?:\/[\w.-]+)+$/i.test(tok)) set.add(tok.toLowerCase());
+    }
+  }
+  return [...set];
+}
+
 /* ---------- path claims ---------- */
 
 export function globToRegex(glob) {
@@ -380,7 +396,7 @@ export function claimOwners(agentId, relPath) {
 
 /* ---------- findings ---------- */
 
-export function postFinding({ agentId, ticket, title, body, tags, severity = 'info', ttl }) {
+export function postFinding({ agentId, ticket, title, body, tags, severity = 'info', ttl, supersedes }) {
   if (!title) throw new Error('title is required');
   if (!['info', 'warn', 'blocker'].includes(severity)) throw new Error('severity must be info|warn|blocker');
   const secs = parseDuration(ttl, 21600); // 6h — stale infra findings are worse than none
@@ -391,13 +407,64 @@ export function postFinding({ agentId, ticket, title, body, tags, severity = 'in
     `INSERT INTO findings (agent_id,ticket,title,body,tags,severity,created_at,expires_at)
      VALUES (?,?,?,?,?,?,?,?)`
   ).run(agentId ?? null, ticket ?? null, title, body ?? null, tagStr, severity, t, t + secs);
-  logEvent(agentId, 'finding', title);
-  return { id: Number(r.lastInsertRowid), tags: tagStr, severity, expires_in: secs };
+  const id = Number(r.lastInsertRowid);
+
+  // Retiring what this replaces is the whole point of superseding: a stale
+  // warning left in the list outranks the correction that fixed it.
+  const retired = [];
+  const ids = (Array.isArray(supersedes) ? supersedes : supersedes === undefined || supersedes === null ? [] : [supersedes])
+    .map((v) => parseInt(v, 10)).filter((v) => Number.isInteger(v) && v !== id);
+  for (const old of ids) {
+    const row = db().prepare('SELECT * FROM findings WHERE id=? AND retired_at IS NULL').get(old);
+    if (!row) continue;
+    db().prepare('UPDATE findings SET retired_at=?, retired_by=?, retired_reason=?, superseded_by=? WHERE id=?')
+      .run(t, agentId ?? null, `superseded by #${id}`, id, old);
+    retired.push(old);
+  }
+  if (retired.length) {
+    db().prepare('UPDATE findings SET supersedes=? WHERE id=?').run(retired.join(' '), id);
+  }
+  logEvent(agentId, 'finding', `#${id} ${title}${retired.length ? ` (supersedes ${retired.map((n) => '#' + n).join(' ')})` : ''}`);
+  return { id, tags: tagStr, severity, expires_in: secs, superseded: retired, requested: ids };
 }
 
-export function findings({ tags, query, severity, since, limit = 10 } = {}) {
+/** Withdraw a finding that is no longer true. Kept, not deleted, for the record. */
+export function retractFinding({ agentId, id, reason }) {
+  const d = db();
+  const row = d.prepare('SELECT * FROM findings WHERE id=?').get(id);
+  if (!row) return { ok: false, why: 'no such finding' };
+  if (row.retired_at) return { ok: false, why: 'already retired', row };
+  d.prepare('UPDATE findings SET retired_at=?, retired_by=?, retired_reason=? WHERE id=?')
+    .run(now(), agentId ?? null, reason ?? null, id);
+  logEvent(agentId, 'retract', `#${id} ${reason || ''}`);
+  return { ok: true, row, wasMine: row.agent_id === agentId };
+}
+
+/** Correct a finding in place - downgrade its severity, fix stale wording, retime it. */
+export function amendFinding({ agentId, id, title, body, tags, severity, ttl }) {
+  const d = db();
+  const row = d.prepare('SELECT * FROM findings WHERE id=?').get(id);
+  if (!row) return { ok: false, why: 'no such finding' };
+  if (row.retired_at) return { ok: false, why: 'already retired', row };
+  if (severity && !['info', 'warn', 'blocker'].includes(severity)) throw new Error('severity must be info|warn|blocker');
   const t = now();
-  let rows = db().prepare('SELECT * FROM findings WHERE expires_at > ? ORDER BY created_at DESC').all(t);
+  const tagStr = tags === undefined ? row.tags
+    : (Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/))
+        .map((x) => String(x).trim().toLowerCase()).filter(Boolean).join(' ');
+  const expires = ttl === undefined ? row.expires_at : t + parseDuration(ttl, 21600);
+  d.prepare(`UPDATE findings SET title=?, body=?, tags=?, severity=?, expires_at=?, amended_at=? WHERE id=?`)
+    .run(title ?? row.title, body === undefined ? row.body : body, tagStr,
+         severity ?? row.severity, expires, t, id);
+  logEvent(agentId, 'amend', `#${id}${severity && severity !== row.severity ? ` ${row.severity}->${severity}` : ''}`);
+  return { ok: true, before: row, after: d.prepare('SELECT * FROM findings WHERE id=?').get(id), wasMine: row.agent_id === agentId };
+}
+
+export function findings({ tags, query, severity, since, limit = 10, includeRetired = false } = {}) {
+  const t = now();
+  let rows = db().prepare(
+    `SELECT * FROM findings WHERE expires_at > ?${includeRetired ? '' : ' AND retired_at IS NULL'}
+     ORDER BY created_at DESC`
+  ).all(t);
   const want = (Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/))
     .map((s) => s.trim().toLowerCase()).filter(Boolean);
   if (want.length) rows = rows.filter((r) => want.some((w) => r.tags.split(' ').includes(w)));
@@ -414,6 +481,42 @@ export function findings({ tags, query, severity, since, limit = 10 } = {}) {
 
 export function dropFinding(id) {
   return db().prepare('DELETE FROM findings WHERE id=?').run(id).changes > 0;
+}
+
+/* ---------- guard rule proposals ----------
+ * Agents can propose rules; proposals never affect enforcement until a human
+ * promotes one. The thing being constrained does not get to edit the constraint.
+ */
+
+export function addProposal({ agentId, ticket, pattern, resource, rationale, example_command }) {
+  const d = db();
+  const dup = d.prepare(
+    `SELECT * FROM guard_proposals WHERE status='pending' AND pattern=? AND resource=?`
+  ).get(pattern, resource);
+  if (dup) return { id: dup.id, duplicate: true };
+  const r = d.prepare(
+    `INSERT INTO guard_proposals (agent_id,ticket,pattern,resource,rationale,example_command,created_at)
+     VALUES (?,?,?,?,?,?,?)`
+  ).run(agentId ?? null, ticket ?? null, pattern, resource, rationale ?? null, example_command ?? null, now());
+  logEvent(agentId, 'propose-rule', `${resource} <- /${pattern}/`);
+  return { id: Number(r.lastInsertRowid), duplicate: false };
+}
+
+export function proposals({ status = 'pending' } = {}) {
+  const d = db();
+  return status === 'all'
+    ? d.prepare('SELECT * FROM guard_proposals ORDER BY id DESC').all()
+    : d.prepare('SELECT * FROM guard_proposals WHERE status=? ORDER BY id DESC').all(status);
+}
+
+export function reviewProposal({ id, status, reason }) {
+  const d = db();
+  const row = d.prepare('SELECT * FROM guard_proposals WHERE id=?').get(id);
+  if (!row) return { ok: false, why: 'no such proposal' };
+  if (row.status !== 'pending') return { ok: false, why: `already ${row.status}`, row };
+  d.prepare('UPDATE guard_proposals SET status=?, reviewed_at=?, reviewed_reason=? WHERE id=?')
+    .run(status, now(), reason ?? null, id);
+  return { ok: true, row };
 }
 
 /* ---------- nudge cooldown ----------

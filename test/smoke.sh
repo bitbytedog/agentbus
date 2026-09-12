@@ -25,7 +25,7 @@ has "$OUT" '"serverInfo"' "initialize returns serverInfo"
 OUT=$(printf '%s\n{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' "$init" | mcp alice)
 has "$OUT" '"acquire"' "tools/list advertises acquire"
 N=$(node -e 'let b="";process.stdin.on("data",d=>b+=d).on("end",()=>{for(const l of b.split("\n")){if(!l.trim())continue;const m=JSON.parse(l);if(m.id===1)console.log(m.result.tools.length)}})' <<<"$OUT")
-[ "$N" = "10" ] && ok "tools/list returns all 10 tools" || bad "tool count" "got $N"
+[ "$N" = "14" ] && ok "tools/list returns all 14 tools" || bad "tool count" "got $N"
 OUT=$(printf '%s\n{"jsonrpc":"2.0","id":9,"method":"nope/nope"}\n' "$init" | mcp alice)
 has "$OUT" '"code":-32601' "unknown method returns JSON-RPC error, does not crash"
 OUT=$(printf '%s\n{"jsonrpc":"2.0","id":8,"method":"ping"}\n' "$init" | mcp alice)
@@ -121,6 +121,49 @@ has "$OUT" "You now hold no path claims" "unclaim is idempotent and accepts a ba
 OUT=$({ printf '%s\n' "$init"; printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'; } | mcp erin)
 has "$OUT" '"unclaim"' "unclaim is advertised in tools/list"
 
+echo; echo "== resource-name validity and suggestions =="
+node --input-type=module -e '
+import { writeFileSync, mkdirSync } from "node:fs";
+mkdirSync(process.env.AGENTBUS_HOME, { recursive: true });
+writeFileSync(process.env.AGENTBUS_HOME + "/guard.json", JSON.stringify({ rules: [
+  { pattern: "terraform\\s+(apply|destroy)", resource: "infra/terraform" },
+  { pattern: "kubectl[^\\n]*\\s-n[=\\s]+(prod|staging)", resource: "k8s/{1}" },
+  { pattern: "ssh\\s+(lab[\\w-]*)", resource: "lab/{1}" },
+  { pattern: "psql[^\\n]*\\s-d[=\\s]+(prod|staging)", resource: "db/{1}" },
+]}));
+const { isGuardedName, suggestResource } = await import("./src/guard.mjs?fresh=" + Date.now());
+const history = ["azure/terraform", "k8s/staging", "db/staging", "made/up/name"];
+const cases = [
+  // name,              valid?, expected suggestion
+  ["infra/terraform",     true,  null],
+  ["k8s/staging",         true,  null],              // valid, and must NOT be offered db/staging
+  ["db/staging",          true,  null],              // the same, in the other direction
+  ["k8s/prod",            true,  null],
+  ["k8s/dev",             false, null],              // not an allowed alternative
+  ["lab/lab-bench-3",     true,  null],
+  ["infra/terraform/vpc", true,  null],              // sub-path of a guarded name
+  ["azure/terraform",     false, "infra/terraform"], // the reported case
+  ["terraform",           false, "infra/terraform"],
+  ["kubernetes/staging",  false, "k8s/staging"],     // only because k8s/staging is itself valid
+  ["azure/terraform-x",   false, "infra/terraform"], // lenient on near-misses by design
+  ["totally/unrelated",   false, null],
+];
+let bad = 0;
+for (const [name, wantValid, wantSuggest] of cases) {
+  const valid = isGuardedName(name);
+  const got = suggestResource(name, history);
+  const gotName = got ? got.name : null;
+  const pass = valid === wantValid && gotName === wantSuggest;
+  console.log(`  ${pass ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} ${name.padEnd(22)} valid=${valid} suggest=${gotName}` +
+    (pass ? "" : `  WANT valid=${wantValid} suggest=${wantSuggest}`));
+  if (!pass) bad++;
+}
+// A bad guess in history must never become the next agent"s suggestion.
+if (suggestResource("azure/terraform", history)?.name === "azure/terraform") { console.log("  \x1b[31mFAIL\x1b[0m history echoed a bad name back"); bad++; }
+process.exit(bad ? 1 : 0);
+' && PASS=$((PASS+12)) || FAIL=$((FAIL+1))
+rm -f "$AGENTBUS_HOME/guard.json"
+
 echo; echo "== claim overlap logic =="
 node --input-type=module -e '
 import { claimsOverlap as o } from "./src/core.mjs";
@@ -153,6 +196,109 @@ OUT=$({ printf '%s\n' "$init"; call 1 findings '{"tags":["nonexistent"]}'; } | m
 has "$OUT" "No findings match" "tag filter excludes non-matches"
 OUT=$({ printf '%s\n' "$init"; call 1 announce '{"ticket":"AB-300"}'; } | mcp dave | text 1)
 has "$OUT" "staging redis is OOMing" "blocker findings surface on announce"
+
+echo; echo "== findings lifecycle: retract, amend, supersede =="
+# The reported scenario: a warn-level finding is fixed by a later info-level one,
+# but sorts above it, so readers hit the stale warning first.
+ID5=$({ printf '%s\n' "$init"; call 1 post_finding '{"title":"VM-5 unproven, arrives enabled, may pick up your queued job","severity":"warn","tags":["vm"],"body":"I am watching provisioning to completion"}'; } | mcp alice | text 1 | sed -n 's/.*finding #\([0-9]*\).*/\1/p')
+[ -n "$ID5" ] && ok "posted the stale warning (#$ID5)" || bad "post" "no id returned"
+OUT=$({ printf '%s\n' "$init"; call 1 findings '{"tags":["vm"]}'; } | mcp bob | text 1)
+has "$OUT" "! #$ID5" "precondition: the stale warning is visible and outranks info"
+OUT=$({ printf '%s\n' "$init"; call 1 post_finding "{\"title\":\"VM-5 provisioning completed and is healthy\",\"severity\":\"info\",\"tags\":[\"vm\"],\"supersedes\":$ID5}"; } | mcp alice | text 1)
+has "$OUT" "Retired #$ID5" "a superseding finding retires the one it replaces"
+OUT=$({ printf '%s\n' "$init"; call 1 findings '{"tags":["vm"]}'; } | mcp bob | text 1)
+hasnt "$OUT" "unproven" "the stale warning is gone from the default list"
+has "$OUT" "provisioning completed" "the correction is what readers now see"
+has "$OUT" "replaces #$ID5" "the correction records what it replaced"
+OUT=$({ printf '%s\n' "$init"; call 1 findings '{"tags":["vm"],"include_retired":true}'; } | mcp bob | text 1)
+has "$OUT" "SUPERSEDED by" "include_retired shows it, marked, for the record"
+
+# Retract and amend as separate verbs.
+ID=$({ printf '%s\n' "$init"; call 1 post_finding '{"title":"CI runner disk nearly full","severity":"blocker","tags":["ci"]}'; } | mcp alice | text 1 | sed -n 's/.*finding #\([0-9]*\).*/\1/p')
+OUT=$({ printf '%s\n' "$init"; call 1 amend_finding "{\"id\":$ID,\"severity\":\"info\",\"title\":\"CI runner disk reclaimed\",\"body\":\"\"}"; } | mcp alice | text 1)
+has "$OUT" "severity blocker -> info" "amend downgrades severity in place"
+OUT=$({ printf '%s\n' "$init"; call 1 findings '{"tags":["ci"]}'; } | mcp bob | text 1)
+has "$OUT" "CI runner disk reclaimed" "amended title is what the fleet reads"
+has "$OUT" "amended" "amended findings are marked as such"
+hasnt "$OUT" "!!" "downgraded finding no longer shows as a blocker"
+OUT=$({ printf '%s\n' "$init"; call 1 retract_finding "{\"id\":$ID,\"reason\":\"resolved\"}"; } | mcp bob | text 1)
+has "$OUT" "Retracted #$ID" "another agent can retract after verifying"
+has "$OUT" "posted by" "retracting someone else's finding says whose it was"
+OUT=$({ printf '%s\n' "$init"; call 1 retract_finding "{\"id\":$ID}"; } | mcp bob | text 1)
+has "$OUT" "already retired" "double retraction is refused cleanly"
+OUT=$({ printf '%s\n' "$init"; call 1 amend_finding '{"id":99999,"severity":"info"}'; } | mcp bob | text 1)
+has "$OUT" "no such finding" "amending a missing finding fails cleanly"
+OUT=$({ printf '%s\n' "$init"; call 1 post_finding '{"title":"x","supersedes":99999}'; } | mcp alice | text 1)
+has "$OUT" "Could not retire #99999" "superseding a missing id is reported, not silent"
+has "$($BIN findings --include-retired --limit 40)" "RETRACTED" "cli can audit retracted findings"
+
+echo; echo "== resource namespace discovery =="
+OUT=$({ printf '%s\n' "$init"; call 1 resources '{}'; } | mcp alice | text 1)
+has "$OUT" "infra/terraform" "resources lists the guarded namespace"
+has "$OUT" "k8s/<prod|production|staging>" "templated resources show their alternatives"
+has "$OUT" "lab/<name>" "free-form capture groups render as a placeholder"
+OUT=$({ printf '%s\n' "$init"; call 1 status '{}'; } | mcp alice | text 1)
+has "$OUT" "GUARDED RESOURCE NAMES" "status now includes the namespace"
+has "$OUT" "infra/terraform" "status names the canonical resources"
+
+# The reported rough edge: guessing azure/terraform and only learning at block time.
+OUT=$({ printf '%s\n' "$init"; call 1 acquire '{"resource":"azure/terraform","ttl":"5m","purpose":"guessing"}'; } | mcp alice | text 1)
+has "$OUT" "GRANTED" "an invented name still grants (leases are advisory)"
+has "$OUT" 'no guarded resource is called "azure/terraform"' "but the wrong name is called out at acquire time"
+has "$OUT" "infra/terraform" "and the real name is suggested"
+OUT=$({ printf '%s\n' "$init"; call 1 acquire '{"resource":"infra/terraform","ttl":"5m"}'; } | mcp bob | text 1)
+hasnt "$OUT" "NOTE: no guarded resource" "a correct name produces no nag"
+OUT=$({ printf '%s\n' "$init"; call 1 acquire '{"resource":"k8s/staging","ttl":"5m"}'; } | mcp bob | text 1)
+hasnt "$OUT" "NOTE: no guarded resource" "a name from a templated rule is recognised"
+{ printf '%s\n' "$init"; call 1 release '{"resource":"*"}'; } | mcp alice >/dev/null
+{ printf '%s\n' "$init"; call 1 release '{"resource":"*"}'; } | mcp bob >/dev/null
+has "$($BIN resources)" "GUARDED" "cli resources works"
+
+echo; echo "== guard-rule proposals: agents propose, humans promote =="
+./bin/agentbus hook session-start <<<"{\"cwd\":\"$PWD\"}" >/dev/null 2>&1
+GUARDED_BEFORE=$($BIN resources)
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ssh vm-7 ./run.sh","pattern":"\\bssh\\s+vm-\\d+","resource":"lab/vm","rationale":"collided with another agent on vm-7"}'; } | mcp alice | text 1)
+has "$OUT" "Queued proposal" "a well-formed proposal is queued"
+has "$OUT" "NOT enforced" "the agent is told it is not enforced"
+has "$OUT" "acquire" "the agent is told to coordinate by convention meanwhile"
+PID=$(sed -n 's/.*Queued proposal #\([0-9]*\).*/\1/p' <<<"$OUT")
+
+printf '{"tool_name":"Bash","tool_input":{"command":"ssh vm-7 ./run.sh"},"cwd":"%s"}' "$PWD" | node bin/agentbus hook pre-tool >/dev/null 2>&1
+RC=$?; [ "$RC" = "0" ] && ok "a pending proposal does NOT enforce anything" || bad "pending enforcement" "rc=$RC"
+
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"git status","pattern":"git","resource":"repo/git"}'; } | mcp alice | text 1)
+has "$OUT" "rejected" "a rule that would block ordinary commands is refused"
+has "$OUT" "git status" "the refusal names the benign command it would have blocked"
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ls","pattern":".*","resource":"x/y"}'; } | mcp alice | text 1)
+has "$OUT" "rejected" "a catastrophically broad pattern is refused"
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"terraform apply -auto-approve","pattern":"terraform\\s+apply","resource":"infra/tf"}'; } | mcp alice | text 1)
+has "$OUT" "already guarded" "a proposal for something already guarded is redirected"
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"foo","pattern":"bar","resource":"a/b"}'; } | mcp alice | text 1)
+has "$OUT" "does not match your own example" "a pattern must match its own example"
+
+OUT=$({ printf '%s\n' "$init"; call 1 resources '{}'; } | mcp bob | text 1)
+has "$OUT" "PROPOSED BUT NOT ENFORCED" "other agents can see the pending queue"
+has "$OUT" "lab/vm" "pending proposals are listed by resource"
+hasnt "$GUARDED_BEFORE" "lab/vm" "pending proposals are absent from the enforced namespace"
+
+OUT=$($BIN proposals)
+has "$OUT" "#$PID" "cli lists the pending proposal for review"
+has "$OUT" "collided with another agent" "review shows the rationale"
+has "$OUT" "ssh vm-7" "review shows the example command"
+
+OUT=$($BIN proposals --accept "$PID")
+has "$OUT" "Accepted #$PID" "a human can promote a proposal"
+has "$($BIN resources)" "lab/vm" "the promoted rule is now in the enforced namespace"
+printf '{"tool_name":"Bash","tool_input":{"command":"ssh vm-9 ./run.sh"},"cwd":"%s"}' "$PWD" | node bin/agentbus hook pre-tool >/dev/null 2>&1
+RC=$?; [ "$RC" = "2" ] && ok "the promoted rule now actually blocks" || bad "post-accept enforcement" "rc=$RC"
+OUT=$($BIN proposals)
+has "$OUT" "No pending" "the accepted proposal leaves the queue"
+OUT=$($BIN proposals --accept "$PID" 2>&1 || true)
+has "$OUT" "already accepted" "a proposal cannot be accepted twice"
+$BIN acquire lab/vm --ttl 5m >/dev/null
+printf '{"tool_name":"Bash","tool_input":{"command":"ssh vm-9 ./run.sh"},"cwd":"%s"}' "$PWD" | node bin/agentbus hook pre-tool >/dev/null 2>&1
+RC=$?; [ "$RC" = "0" ] && ok "holding the promoted resource unblocks the command" || bad "lease honours new rule" "rc=$RC"
+$BIN release lab/vm >/dev/null
 
 echo; echo "== hooks: real enforcement =="
 # Hooks resolve identity by walking the process tree to the Claude session, so
@@ -206,15 +352,8 @@ $BIN release '*' >/dev/null 2>&1
 
 echo; echo "== guard rule matching =="
 node --input-type=module -e '
-import { readFileSync } from "node:fs";
-const src = readFileSync("src/cli.mjs","utf8");
-const m = src.match(/const DEFAULT_GUARD = (\{[\s\S]*?\n\});/);
-const guard = eval("(" + m[1] + ")");
-const match = (cmd) => {
-  for (const r of guard.rules) { const mm = cmd.match(new RegExp(r.pattern,"i"));
-    if (mm) return String(r.resource).replace(/\{(\d+)\}/g,(_,i)=>(mm[+i]||"?").toLowerCase()); }
-  return null;
-};
+import { matchGuard } from "./src/guard.mjs";
+const match = (cmd) => { const hit = matchGuard(cmd); return hit ? hit.resource : null; };
 const cases = [
   ["terraform apply -auto-approve","infra/terraform"],
   ["kubectl -n staging rollout restart deploy/api","k8s/staging"],
@@ -233,7 +372,7 @@ for (const [cmd,want] of cases) { const got = match(cmd);
   if (got===want) console.log(`  \x1b[32mok\x1b[0m   guard: ${JSON.stringify(cmd)} -> ${got}`);
   else { console.log(`  \x1b[31mFAIL\x1b[0m guard: ${JSON.stringify(cmd)} -> ${got}, want ${want}`); f++; } }
 process.exit(f?1:0);
-' && PASS=$((PASS+11)) || FAIL=$((FAIL+1))
+' && PASS=$((PASS+12)) || FAIL=$((FAIL+1))
 
 echo; echo "== concurrent writers (WAL) =="
 for i in $(seq 1 12); do

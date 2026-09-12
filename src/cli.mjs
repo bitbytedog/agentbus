@@ -6,60 +6,13 @@ import * as core from './core.mjs';
 import { db, now, BUS_HOME, DB_PATH } from './db.mjs';
 import { fmtRoster, fmtLeases, fmtFindings } from './fmt.mjs';
 import { whoseTask, explainReasons } from './relevance.mjs';
+import { GUARD_PATH, DEFAULT_GUARD, loadGuard, matchGuard, guardedResources, describeResource,
+         validateProposal, appendRule } from './guard.mjs';
 
 const out = (s) => process.stdout.write(s + '\n');
 const die = (s, code = 1) => { process.stderr.write(s + '\n'); process.exit(code); };
 
 /* ---------- guard rules ---------- */
-
-const GUARD_PATH = join(BUS_HOME, 'guard.json');
-
-const DEFAULT_GUARD = {
-  _comment:
-    'Bash commands matching `pattern` require an agentbus lease on `resource` before they run. ' +
-    '{1},{2}.. interpolate regex capture groups. Patterns are JS regex, case-insensitive. ' +
-    'Set enabled:false to disable a rule without deleting it.',
-  rules: [
-    { pattern: 'terraform\\s+(apply|destroy)', resource: 'infra/terraform', enabled: true },
-    { pattern: '\\bkubectl\\b[^\\n]*(?:\\s-n|\\s--namespace)[=\\s]+(prod|production|staging)\\b', resource: 'k8s/{1}', enabled: true },
-    { pattern: '\\bhelm\\s+(?:install|upgrade|uninstall|rollback)\\b', resource: 'k8s/helm', enabled: true },
-    { pattern: '\\bssh\\s+(?:[\\w.-]+@)?(lab[\\w.-]*|bench[\\w.-]*)', resource: 'lab/{1}', enabled: true },
-    { pattern: '\\bdocker\\s+compose\\b[^\\n]*\\b(up|down)\\b', resource: 'docker/compose', enabled: true },
-    { pattern: '\\b(?:alembic|flyway|liquibase)\\b|\\bmigrate\\s+(?:up|down)\\b|\\b(?:rails|php artisan)\\s+(?:db:)?migrate\\b', resource: 'db/migrations', enabled: true },
-    { pattern: '\\baz\\s+pipelines\\s+run\\b|\\bgh\\s+workflow\\s+run\\b', resource: 'ci/pipeline', enabled: true },
-  ],
-  nudge: {
-    _comment:
-      'Warn when a prompt looks like it was meant for a different Claude session. ' +
-      'minScore: absolute floor. ratio: how much better the other session must score than this one. ' +
-      'cooldown: seconds before re-warning about the same agent.',
-    enabled: true,
-    minScore: 4,
-    ratio: 2.0,
-    cooldown: 1800,
-  },
-};
-
-function loadGuard() {
-  try {
-    if (existsSync(GUARD_PATH)) return JSON.parse(readFileSync(GUARD_PATH, 'utf8'));
-  } catch (e) { process.stderr.write(`[agentbus] guard.json unreadable (${e.message}), using defaults\n`); }
-  return DEFAULT_GUARD;
-}
-
-function matchGuard(command) {
-  for (const r of loadGuard().rules || []) {
-    if (r.enabled === false) continue;
-    let re;
-    try { re = new RegExp(r.pattern, 'i'); } catch { continue; }
-    const m = command.match(re);
-    if (m) {
-      const resource = String(r.resource).replace(/\{(\d+)\}/g, (_, i) => (m[+i] || 'unknown').toLowerCase());
-      return { resource, rule: r };
-    }
-  }
-  return null;
-}
 
 /* ---------- identity for hooks ---------- */
 
@@ -312,8 +265,10 @@ function cmdDoctor() {
   out(`session    ${sess ? `pid ${sess} -> agent ${core.idForPid(sess)}` : 'no claude ancestor found (fine outside a session)'}`);
   out(`agents     ${core.roster().length} live`);
   const rules = (loadGuard().rules || []).filter((r) => r.enabled !== false);
+  const pending = core.proposals({ status: 'pending' });
+  if (pending.length) out(`proposals  ${pending.length} awaiting review (agentbus proposals)`);
   out(`guard rules ${rules.length} enabled:`);
-  for (const r of rules) out(`  ${r.resource}  <-  /${r.pattern}/i`);
+  for (const r of rules) out(`  ${describeResource(r)}  <-  /${r.pattern}/i`);
 }
 
 const settingsBlock = (binPath) => ({
@@ -380,13 +335,19 @@ const USAGE = `agentbus - a coordination bus for concurrent Claude Code sessions
   agentbus watch [--interval 2]      live-refreshing status
   agentbus roster
   agentbus leases
-  agentbus findings [--tags a,b] [--query s] [--severity blocker] [--limit 10]
+  agentbus findings [--tags a,b] [--query s] [--severity blocker] [--limit 10] [--include-retired]
   agentbus acquire <resource> [--ttl 30m] [--purpose "..."] [--mode exclusive|shared]
   agentbus release <resource|*>       give back a shared-resource lease
   agentbus claims                    path claims held across the fleet
   agentbus unclaim <glob|*>          give back a path claim early
   agentbus post <title> [--body "..."] [--tags a,b] [--severity info|warn|blocker] [--ttl 6h]
-  agentbus drop <finding-id>
+  agentbus retract <finding-id> [--reason "..."]    withdraw a finding
+  agentbus amend <finding-id> [--severity info|warn|blocker] [--title ...] [--ttl 2h]
+  agentbus resources                 canonical names of guarded shared resources
+  agentbus proposals [--all]         guard rules agents have proposed (not enforced)
+  agentbus proposals --accept <id>   promote a proposal into guard.json
+  agentbus proposals --reject <id> [--reason "..."]
+  agentbus drop <finding-id>         hard-delete a finding (prefer retract)
   agentbus nudges --clear            reset "wrong session?" warnings for this session
   agentbus events [--limit 20]
   agentbus whose "<text>"            which session is this prompt really about?
@@ -429,6 +390,7 @@ export function main(argv) {
       return out(fmtFindings(core.findings({
         tags: flags.tags, query: flags.query, severity: flags.severity,
         since: flags.since, limit: parseInt(flags.limit, 10) || 10,
+        includeRetired: !!flags['include-retired'],
       })));
     case 'acquire': {
       if (!pos[0]) die('usage: agentbus acquire <resource> [--ttl 30m] [--purpose "..."]');
@@ -488,6 +450,75 @@ export function main(argv) {
     case 'nudges':
       if (flags.clear) { core.clearNudges(agentId()); return out('Cleared.'); }
       return out('Use --clear to reset warnings for this session.');
+    case 'resources': {
+      out('GUARDED (a matching command needs the lease first):');
+      for (const g of guardedResources()) out(`  ${g.resource}`);
+      const held = core.liveLeases();
+      out('\nHELD RIGHT NOW:');
+      out(held.length ? fmtLeases(held, null, core.labelOf) : '  Nothing.');
+      const heldSet = new Set(held.map((l) => l.resource));
+      const seen = core.knownResources().filter((r) => !heldSet.has(r));
+      if (seen.length) { out('\nALSO USED RECENTLY:'); for (const r of seen.slice(0, 20)) out(`  ${r}`); }
+      return;
+    }
+    case 'proposals': {
+      const accept = flags.accept ?? flags.approve, reject = flags.reject;
+      if (accept !== undefined) {
+        const id = parseInt(accept, 10);
+        const row = core.proposals({ status: 'all' }).find((p) => p.id === id);
+        if (!row) die(`No proposal #${id}.`);
+        if (row.status !== 'pending') die(`Proposal #${id} is already ${row.status}.`);
+        const v = validateProposal(row);
+        if (!v.ok) die(`Refusing to accept #${id}, it no longer validates:\n  ${v.errors.join('\n  ')}`);
+        const cfg = appendRule({ pattern: row.pattern, resource: row.resource, proposed_by: row.agent_id, rationale: row.rationale });
+        mkdirSync(BUS_HOME, { recursive: true });
+        if (existsSync(GUARD_PATH)) {
+          const bak = `${GUARD_PATH}.backup-${Date.now()}`;
+          copyFileSync(GUARD_PATH, bak);
+          out(`Backed up ${GUARD_PATH} -> ${bak}`);
+        }
+        writeFileSync(GUARD_PATH, JSON.stringify(cfg, null, 2));
+        core.reviewProposal({ id, status: 'accepted', reason: flags.reason });
+        out(`Accepted #${id}. "${row.resource}" now requires a lease for /${row.pattern}/.`);
+        out('It takes effect on the next guarded command; no restart needed.');
+        return;
+      }
+      if (reject !== undefined) {
+        const id = parseInt(reject, 10);
+        const r = core.reviewProposal({ id, status: 'rejected', reason: flags.reason });
+        return out(r.ok ? `Rejected #${id}.` : `Could not reject #${id}: ${r.why}`);
+      }
+      const rows = core.proposals({ status: flags.all ? 'all' : 'pending' });
+      if (!rows.length) return out('No pending guard-rule proposals.');
+      for (const p of rows) {
+        const v = validateProposal(p);
+        out(`#${p.id} [${p.status}] ${p.resource}`);
+        out(`     pattern  /${p.pattern}/i`);
+        out(`     example  ${p.example_command || '-'}`);
+        out(`     from     ${core.labelOf(p.agent_id)}${p.ticket ? ` (${p.ticket})` : ''}, ${core.fmtDur(now() - p.created_at)} ago`);
+        if (p.rationale) out(`     why      ${p.rationale}`);
+        if (!v.ok) out(`     WARNING  ${v.errors.join('; ')}`);
+        out('');
+      }
+      out('Accept with: agentbus proposals --accept <id>     Reject with: --reject <id> [--reason "..."]');
+      return;
+    }
+    case 'retract': {
+      const id = parseInt(pos[0], 10);
+      if (!Number.isInteger(id)) die('usage: agentbus retract <finding-id> [--reason "..."]');
+      const r = core.retractFinding({ agentId: agentId(), id, reason: flags.reason });
+      return out(r.ok ? `Retracted #${id} ("${r.row.title}")` : `Could not retract #${id}: ${r.why}`);
+    }
+    case 'amend': {
+      const id = parseInt(pos[0], 10);
+      if (!Number.isInteger(id)) die('usage: agentbus amend <finding-id> [--severity info|warn|blocker] [--title "..."] [--body "..."] [--tags a,b] [--ttl 2h]');
+      const r = core.amendFinding({
+        agentId: agentId(), id,
+        title: flags.title, body: flags.body, tags: flags.tags,
+        severity: flags.severity, ttl: flags.ttl,
+      });
+      return out(r.ok ? `Amended #${id} (${r.before.severity} -> ${r.after.severity})` : `Could not amend #${id}: ${r.why}`);
+    }
     case 'drop': return out(core.dropFinding(parseInt(pos[0], 10)) ? 'Dropped.' : 'Not found.');
     case 'events':
       return out(core.recentEvents(parseInt(flags.limit, 10) || 20)

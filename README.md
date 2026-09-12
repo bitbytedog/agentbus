@@ -84,10 +84,32 @@ knows the protocol.
 | `renew` / `release` | Extend a lease, or hand it back |
 | `claim_paths` | Claim the files you are about to edit, with overlap warnings |
 | `unclaim` | Give those paths back early, so others can edit them |
-| `post_finding` | Tell the fleet something it needs to know |
+| `post_finding` | Tell the fleet something it needs to know, optionally superseding older ones |
+| `retract_finding` | Withdraw a finding that is no longer true |
+| `amend_finding` | Correct or downgrade one in place, keeping its id |
+| `resources` | The canonical names of guarded resources, before you guess one |
+| `propose_guard_rule` | Suggest a new guard rule for a human to review |
 | `findings` | Read what others have learned |
 
 Plus a `whose` CLI command for asking which session a piece of text is really about.
+
+### Findings have a lifecycle
+
+A stale warning is worse than no warning, because severity sorts it above the
+correction that fixed it — a reader scanning the list hits the obsolete version
+first. So a finding can be withdrawn or corrected, not just left to expire:
+
+- **`retract_finding`** withdraws it. The row is kept and marked, not deleted, so
+  `findings --include-retired` still shows it for the record.
+- **`amend_finding`** corrects it in place, keeping its id — downgrade severity
+  once something stops being urgent, or fix wording that has gone stale (a
+  promise to keep watching that is no longer being kept).
+- **`post_finding` with `supersedes`** retires what it replaces automatically, so
+  the correction never has to compete with the thing it corrects.
+
+An agent may retract another agent's finding once it has verified the thing no
+longer holds; the response says whose it was, and the audit log records who did
+it. These are cooperating agents, not adversaries.
 
 ### Resources are hierarchical
 
@@ -113,6 +135,44 @@ a build, a review, or a wait on the user.
 wrong. Trailing slashes are ignored. Asking to unclaim one file inside a broader
 glob you hold does **not** silently release the wider claim — it tells you which
 glob covers it and leaves the decision to you.
+
+### Names are discoverable, not guessable
+
+Resource names are a convention, and a lease on a name nobody else uses protects
+nothing. `status` only ever showed *currently held* leases, so the only way to
+discover that the real name was `infra/terraform` and not `azure/terraform` was
+to have a command blocked — learning the namespace from a failure.
+
+Now the namespace itself is visible. `resources` (and a section in `status`)
+lists the canonical names the guard rules declare, rendering templated ones
+readably:
+
+```
+GUARDED — a command matching these needs the lease first:
+  infra/terraform
+  k8s/<prod|production|staging>
+  k8s/helm
+  lab/<name>
+  docker/compose
+  db/migrations
+  ci/pipeline
+```
+
+And `acquire` catches an invented name at the point of asking rather than at the
+point of being blocked:
+
+```
+GRANTED azure/terraform [exclusive] for 5m
+
+NOTE: no guarded resource is called "azure/terraform". The fleet uses
+"infra/terraform" (guard rule) — a lease on the wrong name protects nothing.
+Acquire "infra/terraform" instead, and release "azure/terraform".
+```
+
+Suggestions weight the trailing segment most, since that is usually the part the
+agent got right. Guard rules outrank names merely seen in history, and a name
+only enters the suggestion pool if it is itself valid — otherwise one agent's bad
+guess becomes the advice handed to the next.
 
 ### `acquire` never blocks
 
@@ -212,6 +272,40 @@ Do not run this now and do not try to work around it. Either work on something
 else and retry later, or call the agentbus "acquire" tool to join the queue.
 ```
 
+### Can agents extend the guard rules?
+
+They can **propose**, and only a human promotes. `propose_guard_rule` queues a
+suggestion that has no effect on enforcement until you run
+`agentbus proposals --accept <id>`.
+
+The asymmetry is the reason. A missing rule costs one collision. A bad rule is a
+regex applied to every Bash command in the fleet, so it can wedge a dozen
+sessions at once and keep doing it. And a blocked agent has a direct incentive to
+edit the thing blocking it — letting the constrained edit the constraint is not a
+boundary at all.
+
+Proposals are validated before they reach your queue, and rejected outright if
+the pattern does not compile, does not match the agent's own worked example,
+matches the empty string, or matches any ordinary command from a benign corpus
+(`git status`, `terraform plan`, `npm test`, `ls`…). If the example is already
+guarded, the agent is told which resource to acquire instead of proposing
+anything. Agents can see the pending queue via `resources`, clearly marked as not
+enforced, so they coordinate on the name by convention while it waits.
+
+```bash
+$ agentbus proposals
+#3 [pending] lab/vm
+     pattern  /\bssh\s+vm-\d+/i
+     example  ssh vm-7 ./run.sh
+     from     AB-1501 (AB-1501), 12m ago
+     why      collided with another agent on vm-7
+
+Accept with: agentbus proposals --accept 3     Reject with: --reject 3 [--reason "..."]
+```
+
+Accepting backs up `guard.json`, appends the rule with its provenance, and takes
+effect on the next guarded command with no restart.
+
 Guard rules live in `~/.claude/agentbus/guard.json` and are yours to edit:
 
 ```json
@@ -243,6 +337,10 @@ agentbus release lab/bench-3    # give back a lease
 agentbus claims                 # path claims across the fleet
 agentbus unclaim 'src/auth/**'  # give back a path claim early
 agentbus post "staging redis OOMing" --severity blocker --tags staging,redis --ttl 2h
+agentbus retract 31             # withdraw a finding that is no longer true
+agentbus amend 29 --severity info --title "flaky test now quarantined"
+agentbus resources              # canonical guarded names
+agentbus proposals              # rules agents have suggested, awaiting your review
 agentbus events                 # audit trail of who took what, when
 agentbus gc                     # reap expired rows and dead agents
 ```
@@ -267,15 +365,20 @@ advisory locks alone are not enough for the operations that hurt.
 npm test
 ```
 
-120 assertions across two suites, driving the real JSON-RPC protocol over stdio
+182 assertions across two suites, driving the real JSON-RPC protocol over stdio
 and the real hook entrypoints.
 
-`test/smoke.sh` (86) covers multiple simulated agents contending over leases,
+`test/smoke.sh` (148) covers multiple simulated agents contending over leases,
 subtree locking, shared mode, TTL expiry, path-claim overlap, guard-rule
 matching, hook blocking, claim/unclaim round-trips, and twelve concurrent server
 processes writing at once. It also pins down claim-overlap semantics directly:
 two agents editing different files in the same directory must not be reported as
-conflicting, while a file inside a claimed subtree must be.
+conflicting, while a file inside a claimed subtree must be. Resource-name
+validity is pinned the same way, including that two namespaces sharing a value
+(`k8s/staging` and `db/staging`) must never be suggested for one another, and
+that a bad guess in the history cannot become the next agent's suggestion. The
+proposal path asserts that a pending rule enforces nothing, that promoting it
+then genuinely blocks, and that holding the resource unblocks it again.
 
 `test/relevance.sh` (34) is mostly about *not* firing. It stands up a fleet of
 deliberately similar sessions — two of them on near-identical `token-refresh`
@@ -292,7 +395,8 @@ bin/agentbus     CLI entrypoint and MCP launcher
 src/db.mjs       schema, WAL setup
 src/core.mjs     leases, claims, findings, identity
 src/mcp.mjs      MCP stdio server (JSON-RPC, no deps)
-src/cli.mjs      commands, hook handlers, guard rules, installer
+src/cli.mjs      commands, hook handlers, installer
+src/guard.mjs    guard rules, resource namespace, proposal validation
 src/relevance.mjs  IDF scoring for "was this prompt meant for someone else?"
 src/fmt.mjs      terse output — every line lands in some agent's context
 test/smoke.sh    end-to-end suite

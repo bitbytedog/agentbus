@@ -4,6 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import * as core from './core.mjs';
 import { fmtRoster, fmtLeases, fmtAcquire, fmtFindings } from './fmt.mjs';
+import { guardedResources, suggestResource, validateProposal } from './guard.mjs';
 
 const VERSION = '0.1.0';
 const SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];
@@ -102,7 +103,16 @@ const TOOLS = [
       purpose: str('One line: why you need it. Other agents see this.'),
     }, ['resource']),
     run(a) {
-      return fmtAcquire(core.acquire({ agentId: me(), resource: a.resource, ttl: a.ttl, mode: a.mode || 'exclusive', purpose: a.purpose }));
+      const agentId = me();
+      const res = core.normResource(a.resource);
+      const text = fmtAcquire(core.acquire({ agentId, resource: res, ttl: a.ttl, mode: a.mode || 'exclusive', purpose: a.purpose }));
+      // A lease on an invented name protects nothing, and the agent would only
+      // find out when a guard rule blocked the command it was preparing to run.
+      const hint = suggestResource(res, core.knownResources());
+      if (!hint) return text;
+      return text + `\n\nNOTE: no guarded resource is called "${res}". The fleet uses ` +
+        `"${hint.name}" (${hint.source}) — a lease on the wrong name protects nothing. ` +
+        `Acquire "${hint.name}" instead, and release "${res}". Call "resources" to see the full namespace.`;
     },
   },
   {
@@ -125,6 +135,36 @@ const TOOLS = [
     description: 'Extend a lease you already hold. Use when work is taking longer than the TTL you asked for, before it expires.',
     inputSchema: S({ resource: str('Resource path.'), ttl: str('Additional time, e.g. "30m".') }, ['resource']),
     run(a) { return fmtAcquire(core.acquire({ agentId: me(), resource: a.resource, ttl: a.ttl, purpose: a.purpose })); },
+  },
+  {
+    name: 'resources',
+    description:
+      'List the canonical names of the shared resources this machine guards, before you try to acquire one. Resource names are conventions, not free text: a lease on a name nobody else uses protects nothing, and commands are blocked by name. Call this rather than guessing a namespace.',
+    inputSchema: S({}),
+    run() {
+      me();
+      const guarded = guardedResources();
+      const held = core.liveLeases();
+      const heldSet = new Set(held.map((l) => l.resource));
+      const seen = core.knownResources().filter((r) => !heldSet.has(r));
+      const lines = ['GUARDED — a command matching these needs the lease first:'];
+      for (const g of guarded) lines.push(`  ${g.resource}`);
+      lines.push('', 'HELD RIGHT NOW:');
+      lines.push(held.length ? fmtLeases(held, self.id, core.labelOf) : '  Nothing.');
+      if (seen.length) {
+        lines.push('', 'ALSO USED BY THE FLEET RECENTLY (not guarded, but the established name):');
+        for (const r of seen.slice(0, 20)) lines.push(`  ${r}`);
+      }
+      const pending = core.proposals({ status: 'pending' });
+      if (pending.length) {
+        lines.push('', 'PROPOSED BUT NOT ENFORCED (awaiting human review — do not rely on these):');
+        for (const p of pending.slice(0, 10)) lines.push(`  #${p.id} ${p.resource} <- /${p.pattern}/`);
+      }
+      lines.push('', 'Names are hierarchical; holding a parent locks the subtree. ' +
+        '<angle brackets> mark the part you fill in. Resources not listed here are free to invent, ' +
+        'but prefer an existing namespace so other agents recognise it.');
+      return lines.join('\n');
+    },
   },
   {
     name: 'claim_paths',
@@ -193,25 +233,113 @@ const TOOLS = [
       tags: { type: 'array', items: { type: 'string' }, description: 'e.g. ["staging","redis","flaky-test"].' },
       severity: { type: 'string', enum: ['info', 'warn', 'blocker'], description: 'blocker = will waste other agents\' time right now.' },
       ttl: str('How long it stays true, e.g. "2h", "24h". Default 6h.'),
+      supersedes: {
+        oneOf: [{ type: 'array', items: { type: 'integer' } }, { type: 'integer' }],
+        description: 'Finding id(s) this replaces. They are retired automatically, so readers do not hit the stale version first. Use this instead of leaving a correction to compete with what it corrects.',
+      },
     }, ['title']),
     run(a) {
       const agent = core.roster().find((r) => r.id === self.id);
-      const r = core.postFinding({ agentId: me(), ticket: agent?.ticket, title: a.title, body: a.body, tags: a.tags, severity: a.severity, ttl: a.ttl });
-      return `Posted finding #${r.id} [${r.severity}] visible to the fleet for ${core.fmtDur(r.expires_in)}.`;
+      const r = core.postFinding({
+        agentId: me(), ticket: agent?.ticket, title: a.title, body: a.body,
+        tags: a.tags, severity: a.severity, ttl: a.ttl, supersedes: a.supersedes,
+      });
+      let text = `Posted finding #${r.id} [${r.severity}] visible to the fleet for ${core.fmtDur(r.expires_in)}.`;
+      if (r.superseded.length) text += ` Retired ${r.superseded.map((n) => '#' + n).join(', ')}.`;
+      const missed = r.requested.filter((n) => !r.superseded.includes(n));
+      if (missed.length) text += ` Could not retire ${missed.map((n) => '#' + n).join(', ')} (not found, or already retired).`;
+      return text;
     },
   },
   {
     name: 'findings',
     description:
-      'Read what other agents have shared. Call this BEFORE debugging shared infrastructure or chasing a confusing failure — someone else may already have diagnosed it. Filter by tag or free-text query.',
+      'Read what other agents have shared. Call this BEFORE debugging shared infrastructure or chasing a confusing failure — someone else may already have diagnosed it. Filter by tag or free-text query. Retracted findings are hidden; pass include_retired to see them.',
     inputSchema: S({
       tags: { type: 'array', items: { type: 'string' }, description: 'Only findings with any of these tags.' },
       query: str('Free-text match on title/body/tags.'),
       severity: { type: 'string', enum: ['info', 'warn', 'blocker'] },
       since: str('Only findings newer than this, e.g. "2h".'),
       limit: { type: 'integer', description: 'Max results, default 10.' },
+      include_retired: { type: 'boolean', description: 'Also show withdrawn and superseded findings.' },
     }),
-    run(a) { me(); return fmtFindings(core.findings(a)); },
+    run(a) { me(); return fmtFindings(core.findings({ ...a, includeRetired: a.include_retired })); },
+  },
+  {
+    name: 'propose_guard_rule',
+    description:
+      'Propose that a command pattern should require a resource lease, when you have found shared infrastructure the guard rules do not cover yet. This is a SUGGESTION ONLY: it is queued for a human to review and has no effect on what is enforced, so do not rely on it taking effect and do not propose a rule as a way around being blocked. Propose only from experience - a real collision or near miss you actually hit.',
+    inputSchema: S({
+      example_command: str('A real command this should catch, e.g. "ssh vm-7 ./run.sh". Required, and the pattern must match it.'),
+      pattern: str('JS regex, case-insensitive, matched against the whole command line. Make it specific: it must not match ordinary commands like "git status" or "terraform plan".'),
+      resource: str('The resource name to require, e.g. "lab/vm". Prefer an existing namespace - call "resources" first.'),
+      rationale: str('One or two lines: what collision or near miss you hit that this would have prevented.'),
+    }, ['example_command', 'pattern', 'resource']),
+    run(a) {
+      const agentId = me();
+      const v = validateProposal(a);
+      if (v.covered) {
+        return `No proposal needed: ${JSON.stringify(v.normalized.example_command)} is already guarded as ` +
+               `"${v.covered.resource}". Acquire that resource instead.`;
+      }
+      if (!v.ok) {
+        return `Proposal rejected, nothing was queued:\n` + v.errors.map((e) => `  - ${e}`).join('\n') +
+               `\nFix the pattern and try again, or post a finding describing the gap instead.`;
+      }
+      const agent = core.roster().find((r) => r.id === self.id);
+      const r = core.addProposal({
+        agentId, ticket: agent?.ticket, rationale: a.rationale, ...v.normalized,
+      });
+      return (r.duplicate
+        ? `An identical proposal is already queued as #${r.id}.`
+        : `Queued proposal #${r.id}: "${v.normalized.resource}" for /${v.normalized.pattern}/.`) +
+        `\nIt is NOT enforced. A human must review it ("agentbus proposals"). ` +
+        `Meanwhile, acquire "${v.normalized.resource}" by convention and tell other agents via post_finding, ` +
+        `so the fleet coordinates on it before the rule exists.`;
+    },
+  },
+  {
+    name: 'retract_finding',
+    description:
+      'Withdraw a finding that is no longer true, so nobody acts on it. Do this as soon as the thing you reported is fixed, or as soon as you realise you were wrong — a stale warning is worse than no warning, because it sorts above the correction and readers hit it first. You may retract another agent\'s finding if you have verified it no longer holds; say so in the reason.',
+    inputSchema: S({
+      id: { type: 'integer', description: 'The finding id, as shown in the findings list.' },
+      reason: str('One line: why it no longer holds. Other agents see this in the audit log.'),
+    }, ['id']),
+    run(a) {
+      const agentId = me();
+      const r = core.retractFinding({ agentId, id: a.id, reason: a.reason });
+      if (!r.ok) return `Could not retract #${a.id}: ${r.why}.`;
+      return `Retracted #${a.id} ("${r.row.title}").` +
+        (r.wasMine ? '' : ` Note: that finding was posted by ${core.labelOf(r.row.agent_id)}, not you.`) +
+        ' It no longer appears in the findings list.';
+    },
+  },
+  {
+    name: 'amend_finding',
+    description:
+      'Correct a finding in place, keeping its id. Use this to downgrade severity once something stops being urgent, to fix wording that has gone stale (a promise to keep watching that you are no longer keeping), or to extend or shorten how long it stays true. Prefer amending over posting a second finding that competes with the first.',
+    inputSchema: S({
+      id: { type: 'integer', description: 'The finding id.' },
+      title: str('Replacement title.'),
+      body: str('Replacement body. Pass an empty string to clear it.'),
+      tags: { type: 'array', items: { type: 'string' }, description: 'Replacement tags.' },
+      severity: { type: 'string', enum: ['info', 'warn', 'blocker'], description: 'New severity — downgrade once it stops being urgent.' },
+      ttl: str('New lifetime from now, e.g. "30m".'),
+    }, ['id']),
+    run(a) {
+      const agentId = me();
+      const r = core.amendFinding({ agentId, id: a.id, title: a.title, body: a.body, tags: a.tags, severity: a.severity, ttl: a.ttl });
+      if (!r.ok) return `Could not amend #${a.id}: ${r.why}.`;
+      const bits = [];
+      if (r.before.severity !== r.after.severity) bits.push(`severity ${r.before.severity} -> ${r.after.severity}`);
+      if (r.before.title !== r.after.title) bits.push('title');
+      if (r.before.body !== r.after.body) bits.push('body');
+      if (r.before.tags !== r.after.tags) bits.push('tags');
+      if (r.before.expires_at !== r.after.expires_at) bits.push(`expiry now ${core.fmtDur(r.after.expires_at - Math.floor(Date.now() / 1000))} away`);
+      return `Amended #${a.id}${bits.length ? ': ' + bits.join(', ') : ' (no change)'}.` +
+        (r.wasMine ? '' : ` Note: that finding was posted by ${core.labelOf(r.before.agent_id)}, not you.`);
+    },
   },
   {
     name: 'status',
@@ -228,6 +356,7 @@ const TOOLS = [
         claims.length
           ? claims.map((c) => `${c.agent_id === self.id ? '*' : ' '}${c.glob} ${core.labelOf(c.agent_id)} exp ${core.fmtDur(c.expires_at - t)}`).join('\n')
           : 'None.',
+        '', 'GUARDED RESOURCE NAMES', guardedResources().map((g) => `  ${g.resource}`).join('\n'),
         '', 'FINDINGS', fmtFindings(core.findings({ limit: 8 })),
       ].join('\n');
     },

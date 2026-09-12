@@ -69,6 +69,20 @@ CREATE TABLE IF NOT EXISTS findings (
 );
 CREATE INDEX IF NOT EXISTS findings_exp ON findings(expires_at);
 
+CREATE TABLE IF NOT EXISTS guard_proposals (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id        TEXT,
+  ticket          TEXT,
+  pattern         TEXT NOT NULL,
+  resource        TEXT NOT NULL,
+  rationale       TEXT,
+  example_command TEXT,
+  created_at      INTEGER NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'pending',
+  reviewed_at     INTEGER,
+  reviewed_reason TEXT
+);
+
 CREATE TABLE IF NOT EXISTS nudges (
   agent_id       TEXT NOT NULL,
   about_agent_id TEXT NOT NULL,
@@ -86,6 +100,25 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
 `;
 
+/* Additive migrations, so a bus already running on a VM upgrades in place. */
+function ensureColumns(d, table, cols) {
+  const have = new Set(d.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+  for (const [name, decl] of Object.entries(cols)) {
+    if (!have.has(name)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`);
+  }
+}
+
+function migrate(d) {
+  ensureColumns(d, 'findings', {
+    retired_at: 'INTEGER',
+    retired_by: 'TEXT',
+    retired_reason: 'TEXT',
+    superseded_by: 'INTEGER',
+    supersedes: 'TEXT',
+    amended_at: 'INTEGER',
+  });
+}
+
 let _db = null;
 
 export function db() {
@@ -98,6 +131,7 @@ export function db() {
   d.exec('PRAGMA synchronous = NORMAL');
   d.exec('PRAGMA foreign_keys = ON');
   d.exec(SCHEMA);
+  migrate(d);
   _db = d;
   return d;
 }

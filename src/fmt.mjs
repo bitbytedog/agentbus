@@ -50,9 +50,15 @@ export function fmtFindings(rows) {
   if (!rows.length) return 'No findings match.';
   return rows
     .map((f) => {
-      const sev = f.severity === 'blocker' ? '!!' : f.severity === 'warn' ? '! ' : '  ';
+      const sev = f.retired_at ? '--' : f.severity === 'blocker' ? '!!' : f.severity === 'warn' ? '! ' : '  ';
+      const marks = [
+        f.retired_at && (f.superseded_by ? `SUPERSEDED by #${f.superseded_by}` : 'RETRACTED'),
+        f.supersedes && `replaces ${f.supersedes.split(' ').map((n) => '#' + n).join(' ')}`,
+        f.amended_at && 'amended',
+      ].filter(Boolean);
       const head = `${sev}#${f.id} ${f.title}  [${f.tags || '-'}] ${fmtDur(f.age)} ago` +
-        (f.ticket ? ` (${f.ticket})` : '');
+        (f.ticket ? ` (${f.ticket})` : '') +
+        (marks.length ? `  <${marks.join('; ')}>` : '');
       return f.body ? `${head}\n    ${String(f.body).replace(/\n/g, '\n    ')}` : head;
     })
     .join('\n');
