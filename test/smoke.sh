@@ -121,6 +121,42 @@ has "$OUT" "You now hold no path claims" "unclaim is idempotent and accepts a ba
 OUT=$({ printf '%s\n' "$init"; printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'; } | mcp erin)
 has "$OUT" '"unclaim"' "unclaim is advertised in tools/list"
 
+echo; echo "== guard matching: text vs actual invocations =="
+node --input-type=module -e '
+import { matchGuards } from "./src/guard.mjs";
+const t = (label, cmd, want) => {
+  const got = matchGuards(cmd).map((h) => h.resource).sort();
+  const ok = JSON.stringify(got) === JSON.stringify([...want].sort());
+  console.log(`  ${ok ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} ${label}` + (ok ? "" : `  got [${got}] want [${want}]`));
+  return ok ? 0 : 1;
+};
+let bad = 0;
+// Writing a file that merely mentions a guarded command is not an invocation.
+bad += t("heredoc fixture mentioning terraform", "cat > t.sh <<\x27EOF\x27\nterraform plan\nterraform apply\nEOF", []);
+bad += t("heredoc via tee containing kubectl prod", "tee m.yaml <<EOF\nkubectl -n prod get pods\nEOF", []);
+bad += t("indented heredoc <<-", "cat > f <<-EOF\n\tterraform apply\n\tEOF", []);
+bad += t("echo mentioning terraform", "echo terraform apply is what I would run", []);
+bad += t("printf redirected to a file", "printf \x27terraform destroy\\n\x27 > notes.txt", []);
+// ...but anything that could actually execute the text still counts.
+bad += t("plain terraform apply", "terraform apply -auto-approve", ["infra/terraform"]);
+bad += t("heredoc fed to bash", "bash <<\x27EOF\x27\nterraform apply\nEOF", ["infra/terraform"]);
+bad += t("heredoc fed to sudo bash", "sudo bash <<EOF\nterraform destroy\nEOF", ["infra/terraform"]);
+bad += t("heredoc fed to python", "python3 - <<\x27EOF\x27\nterraform apply\nEOF", ["infra/terraform"]);
+bad += t("echo piped into bash", "echo terraform apply | bash", ["infra/terraform"]);
+bad += t("command on a line after a heredoc", "cat > f <<\x27EOF\x27\nhi\nEOF\nterraform apply", ["infra/terraform"]);
+bad += t("command after an echo separator", "echo hi; terraform apply", ["infra/terraform"]);
+bad += t("unterminated heredoc strips nothing", "cat > f <<\x27EOF\x27\nterraform apply", ["infra/terraform"]);
+bad += t("<< inside quotes is not a heredoc", "echo \x27a << b\x27; terraform apply", ["infra/terraform"]);
+// Quoted values must stay guarded - stripping quotes would unguard prod.
+bad += t("single-quoted guarded value", "kubectl -n \x27prod\x27 get pods", ["k8s/prod"]);
+bad += t("double-quoted guarded value", "kubectl --namespace=\"staging\" get po", ["k8s/staging"]);
+bad += t("unquoted guarded value", "kubectl -n prod get pods", ["k8s/prod"]);
+// A command touching two guarded resources needs both leases.
+bad += t("two resources in one command", "ssh lab-1 ./x.sh && terraform apply", ["infra/terraform", "lab/lab-1"]);
+bad += t("ssh heredoc runs remotely", "ssh lab-1 <<\x27EOF\x27\nterraform apply\nEOF", ["infra/terraform", "lab/lab-1"]);
+process.exit(bad ? 1 : 0);
+' && PASS=$((PASS+19)) || FAIL=$((FAIL+1))
+
 echo; echo "== resource-name validity and suggestions =="
 node --input-type=module -e '
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -300,6 +336,55 @@ printf '{"tool_name":"Bash","tool_input":{"command":"ssh vm-9 ./run.sh"},"cwd":"
 RC=$?; [ "$RC" = "0" ] && ok "holding the promoted resource unblocks the command" || bad "lease honours new rule" "rc=$RC"
 $BIN release lab/vm >/dev/null
 
+echo; echo "== proposal notation: the displayed form is accepted =="
+propose_res() {
+  { printf '%s\n' "$init"; call 1 propose_guard_rule "{\"example_command\":\"ssh node-7 ./run.sh\",\"pattern\":\"\\\\bssh\\\\s+(node-[0-9]+)\",\"resource\":\"$1\",\"rationale\":\"notation check\"}"; } | mcp erin | text 1
+}
+OUT=$(propose_res 'lab/<name>')
+has "$OUT" "Queued proposal" "the angle form shown by 'resources' is accepted when proposing"
+OUT=$(propose_res 'lab/{1}')
+has "$OUT" "already queued" "the {1} form normalises to the same rule, so it dedupes"
+OUT=$(propose_res 'lab/fixed')
+has "$OUT" "Queued proposal" "a fixed name with no placeholder is accepted too"
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ssh node-8 ./run.sh","pattern":"\\bssh\\s+node-[0-9]+","resource":"lab/{1}"}'; } | mcp erin | text 1)
+has "$OUT" "capture group" "a placeholder with no matching capture group is explained, not just refused"
+OUT=$({ printf '%s\n' "$init"; call 1 resources '{}'; } | mcp erin | text 1)
+has "$OUT" 'written "{1}"' "the resources tool documents the proposal notation"
+
+echo; echo "== re-registration must not wipe what an agent told us =="
+node --input-type=module -e '
+import * as core from "./src/core.mjs";
+core.announce({ id: "re1", pid: null, workdir: "/w", branch: "main" });
+core.announce({ id: "re1", pid: null, workdir: "/w", ticket: "AB-42", summary: "doing the thing" });
+// What the server re-sends on reconnect: autodetected branch, nothing else known.
+core.announce({ id: "re1", pid: null, workdir: "/w", branch: "main", ticket: "", summary: "" });
+const r = core.roster().find((a) => a.id === "re1");
+let bad = 0;
+const check = (label, got, want) => {
+  const ok = got === want;
+  console.log(`  ${ok ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} ${label} (${got})`);
+  if (!ok) bad++;
+};
+check("ticket survives re-registration", r.ticket, "AB-42");
+check("summary survives re-registration", r.summary, "doing the thing");
+check("label survives re-registration", r.label, "AB-42");
+check("actor is stable across sessions", core.actorKey({ workdir: "/w", ticket: "AB-42" }), core.actorOf("re1"));
+process.exit(bad ? 1 : 0);
+' && PASS=$((PASS+4)) || FAIL=$((FAIL+1))
+
+echo; echo "== attribution survives a session restart =="
+# Same workdir and ticket, new session id: that is the same worker, not a stranger.
+{ printf '%s\n' "$init"; call 1 announce '{"ticket":"AB-9001","summary":"tf work"}'; } | mcp sess-one >/dev/null
+FID=$({ printf '%s\n' "$init"; call 1 post_finding '{"title":"tf state lock stuck","severity":"warn","tags":["tf"]}'; } | mcp sess-one | text 1 | sed -n 's/.*finding #\([0-9]*\).*/\1/p')
+{ printf '%s\n' "$init"; call 1 announce '{"ticket":"AB-9001","summary":"tf work, after restart"}'; } | mcp sess-two >/dev/null
+OUT=$({ printf '%s\n' "$init"; call 1 retract_finding "{\"id\":$FID,\"reason\":\"lock cleared\"}"; } | mcp sess-two | text 1)
+has "$OUT" "earlier session" "retracting your own finding after a restart is attributed to you"
+hasnt "$OUT" "not you" "it no longer reads as touching someone else's finding"
+FID2=$({ printf '%s\n' "$init"; call 1 post_finding '{"title":"another tf note","tags":["tf"]}'; } | mcp sess-one | text 1 | sed -n 's/.*finding #\([0-9]*\).*/\1/p')
+{ printf '%s\n' "$init"; call 1 announce '{"ticket":"AB-9999","summary":"unrelated"}'; } | mcp stranger >/dev/null
+OUT=$({ printf '%s\n' "$init"; call 1 retract_finding "{\"id\":$FID2,\"reason\":\"verified\"}"; } | mcp stranger | text 1)
+has "$OUT" "not you" "a genuinely different worker is still flagged as such"
+
 echo; echo "== hooks: real enforcement =="
 # Hooks resolve identity by walking the process tree to the Claude session, so
 # these run against the genuine ancestry path, not a stub.
@@ -322,6 +407,27 @@ has "$OUT" "infra/terraform" "block message names the resource to acquire"
 $BIN acquire infra/terraform --ttl 10m --purpose "test" >/dev/null
 OUT=$(hook pre-tool "$(BASH_TOOL '"terraform apply -auto-approve"')")
 has "$OUT" "rc=0" "same command passes once the lease is held"
+
+OUT=$(hook pre-tool "$(BASH_TOOL '"cat > fixture.sh <<EOF\nterraform apply\nEOF"')")
+has "$OUT" "rc=0" "writing a heredoc that mentions terraform is not blocked"
+$BIN release infra/terraform >/dev/null
+OUT=$(hook pre-tool "$(BASH_TOOL '"terraform apply"')")
+has "$OUT" 'matched "terraform apply"' "the block names the text that matched"
+has "$OUT" "false positive" "the block tells you what to do if the match is incidental"
+has "$OUT" "NOT disguise" "and explicitly rules out working around it"
+OUT=$(hook pre-tool "$(BASH_TOOL '"ssh lab-7 ./x.sh \u0026\u0026 terraform apply"')")
+has "$OUT" "rc=2" "a command touching two guarded resources is blocked"
+has "$OUT" "lab/lab-7" "both resources are named"
+has "$OUT" "infra/terraform" "including the second one"
+$BIN acquire infra/terraform --ttl 5m >/dev/null
+OUT=$(hook pre-tool "$(BASH_TOOL '"ssh lab-7 ./x.sh \u0026\u0026 terraform apply"')")
+has "$OUT" "rc=2" "holding only one of two required leases still blocks"
+hasnt "$OUT" 'matched "terraform apply"' "the lease it already holds is not listed as missing"
+$BIN acquire lab/lab-7 --ttl 5m >/dev/null
+OUT=$(hook pre-tool "$(BASH_TOOL '"ssh lab-7 ./x.sh \u0026\u0026 terraform apply"')")
+has "$OUT" "rc=0" "holding both leases allows it"
+$BIN release '*' >/dev/null
+$BIN acquire infra/terraform --ttl 10m --purpose "test" >/dev/null
 
 $BIN release infra/terraform >/dev/null
 { printf '%s\n' "$init"; call 1 acquire '{"resource":"infra/terraform","ttl":"30m","purpose":"prod rollout"}'; } | mcp mallory >/dev/null
@@ -365,7 +471,7 @@ const cases = [
   ["alembic upgrade head","db/migrations"],
   ["ls -la",null],
   ["git status",null],
-  ["echo terraform apply is what I would run","infra/terraform"],
+  ["echo terraform apply is what I would run",null],  // text, not an invocation
 ];
 let f=0;
 for (const [cmd,want] of cases) { const got = match(cmd);

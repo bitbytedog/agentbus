@@ -6,7 +6,7 @@ import * as core from './core.mjs';
 import { db, now, BUS_HOME, DB_PATH } from './db.mjs';
 import { fmtRoster, fmtLeases, fmtFindings } from './fmt.mjs';
 import { whoseTask, explainReasons } from './relevance.mjs';
-import { GUARD_PATH, DEFAULT_GUARD, loadGuard, matchGuard, guardedResources, describeResource,
+import { GUARD_PATH, DEFAULT_GUARD, loadGuard, matchGuard, matchGuards, executableText, guardedResources, describeResource,
          validateProposal, appendRule } from './guard.mjs';
 
 const out = (s) => process.stdout.write(s + '\n');
@@ -99,29 +99,40 @@ function hookPreTool() {
 
   if (tool === 'Bash') {
     const cmd = String(ti.command || '');
-    const hit = matchGuard(cmd);
-    if (!hit) process.exit(0);
+    const hits = matchGuards(cmd);
+    if (!hits.length) process.exit(0);
 
-    const held = core.liveLeases().some(
-      (l) => l.agent_id === a.id && core.resourceConflicts(hit.resource, l.resource)
+    const leases = core.liveLeases();
+    const missing = hits.filter(
+      (h) => !leases.some((l) => l.agent_id === a.id && core.resourceConflicts(h.resource, l.resource))
     );
-    if (held) process.exit(0);
+    if (!missing.length) process.exit(0);
 
-    const blockers = core.blockedBy(a.id, hit.resource);
-    if (blockers.length) {
-      const who = blockers
+    // Naming the matched text makes a false positive obvious instead of mysterious:
+    // a rule can fire on a string the command merely contains.
+    const why = missing
+      .map((h) => `  "${h.resource}" — matched ${JSON.stringify(h.matched)}`)
+      .join('\n');
+
+    const taken = missing.flatMap((h) => core.blockedBy(a.id, h.resource));
+    if (taken.length) {
+      const who = taken
         .map((b) => `  ${b.resource} held by ${b.holder_label} (${b.agent_id}), frees in ~${core.fmtDur(b.expires_in)}${b.purpose ? ` - ${b.purpose}` : ''}`)
         .join('\n');
       BLOCK(
-        `[agentbus] BLOCKED: this command needs the shared resource "${hit.resource}", which another agent is using:\n${who}\n` +
+        `[agentbus] BLOCKED. This command needs shared resource(s) another agent is using:\n${why}\n${who}\n` +
         `Do not run this now and do not try to work around it. Either work on something else and retry later, ` +
         `or call the agentbus "acquire" tool to join the queue.`
       );
     }
     BLOCK(
-      `[agentbus] BLOCKED: this command touches the shared resource "${hit.resource}" and you do not hold a lease on it.\n` +
-      `It is currently free. Call the agentbus "acquire" tool with resource="${hit.resource}" ` +
-      `(a short ttl and a one-line purpose), then run the command again. Call "release" when you are done.`
+      `[agentbus] BLOCKED. This command matched guarded resource(s) you do not hold a lease on:\n${why}\n` +
+      `They are currently free. Call the agentbus "acquire" tool for ${missing.map((h) => `"${h.resource}"`).join(' and ')} ` +
+      `(short ttl, one-line purpose), then run the command again, and "release" when done.\n` +
+      `If the matched text above is not an actual invocation — a string in a file you are writing, a ` +
+      `fixture, a comment — this is a false positive in the rule. Do NOT disguise the text to get past ` +
+      `it and do NOT take a lease you have no use for: run "agentbus check" to confirm, then report it ` +
+      `with post_finding so the pattern can be tightened.`
     );
   }
 
@@ -343,6 +354,7 @@ const USAGE = `agentbus - a coordination bus for concurrent Claude Code sessions
   agentbus post <title> [--body "..."] [--tags a,b] [--severity info|warn|blocker] [--ttl 6h]
   agentbus retract <finding-id> [--reason "..."]    withdraw a finding
   agentbus amend <finding-id> [--severity info|warn|blocker] [--title ...] [--ttl 2h]
+  agentbus check '<command>'          would this command be blocked, and why?
   agentbus resources                 canonical names of guarded shared resources
   agentbus proposals [--all]         guard rules agents have proposed (not enforced)
   agentbus proposals --accept <id>   promote a proposal into guard.json
@@ -450,6 +462,30 @@ export function main(argv) {
     case 'nudges':
       if (flags.clear) { core.clearNudges(agentId()); return out('Cleared.'); }
       return out('Use --clear to reset warnings for this session.');
+    case 'check': {
+      const cmd = pos.join(' ');
+      if (!cmd) die('usage: agentbus check \'<shell command>\'');
+      const hits = matchGuards(cmd);
+      const exec = executableText(cmd);
+      if (exec !== cmd) {
+        out('Executable part considered (heredoc bodies and echo/printf payloads removed):');
+        out(exec.split('\n').map((l) => '  | ' + l).join('\n'));
+        out('');
+      }
+      if (!hits.length) return out('No guard rule matches. This command would not be blocked.');
+      out('Would require a lease on:');
+      for (const h of hits) {
+        out(`  ${h.resource}   matched ${JSON.stringify(h.matched)}`);
+        out(`      rule /${h.rule.pattern}/i`);
+      }
+      const me = agentId();
+      const leases = core.liveLeases();
+      for (const h of hits) {
+        const held = leases.some((l) => l.agent_id === me && core.resourceConflicts(h.resource, l.resource));
+        out(`  ${held ? 'HELD' : 'not held'} by ${me}: ${h.resource}`);
+      }
+      return;
+    }
     case 'resources': {
       out('GUARDED (a matching command needs the lease first):');
       for (const g of guardedResources()) out(`  ${g.resource}`);

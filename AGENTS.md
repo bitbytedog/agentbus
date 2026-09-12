@@ -61,6 +61,14 @@ ticket. They share lab hardware, deploy targets, CI and databases. The
 - It is a guess, not a verdict — but the other session may have uncommitted work
   in flight that you cannot see, so it is worth the one question.
 
+**If a guard blocks a command that does not actually invoke the resource**
+- It can happen: a rule matches text your command merely contains — a fixture, a
+  string in a file you are writing, a comment. The block message names exactly
+  what matched, and `agentbus check '<command>'` confirms it.
+- Do NOT disguise the text to get past the guard, and do NOT take a lease you
+  have no honest use for. Report it with `post_finding` so the pattern can be
+  tightened, and say plainly what you did instead.
+
 Some of this is enforced: commands touching guarded resources are blocked until
 you hold the lease, and edits inside another agent's claimed paths are blocked.
 A block is information, not an obstacle to route around.

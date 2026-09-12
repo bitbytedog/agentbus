@@ -83,26 +83,62 @@ export function resolveAgentByAncestry(maxDepth = 12) {
   return null;
 }
 
+/* ---------- actor identity ----------
+ * An agent id is per-session, so a restart produces a new one. For attribution
+ * that is wrong: retracting your own finding after a restart should not read as
+ * touching someone else's. The actor is the stable thing behind the sessions -
+ * the same work, in the same place, across restarts.
+ */
+
+export function actorKey({ workdir, ticket, branch, label }) {
+  const what = ticket || branch || label || '';
+  return 'k' + shortHash(`${hostname()}:${workdir || ''}:${String(what).toLowerCase()}`);
+}
+
+export function actorOf(agentId) {
+  const a = db().prepare('SELECT workdir, ticket, branch, label FROM agents WHERE id=?').get(agentId);
+  return a ? actorKey(a) : null;
+}
+
+/** Same logical worker, even across a session restart? */
+export function sameActor(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const ka = actorOf(a), kb = actorOf(b);
+  return !!ka && ka === kb;
+}
+
 /* ---------- agents ---------- */
 
 export function announce({ id, pid, ticket, branch, workdir, summary, label }) {
   const d = db();
   const t = now();
   const existing = d.prepare('SELECT * FROM agents WHERE id = ?').get(id);
-  const lbl = label || ticket || branch || (workdir || '').split('/').pop() || id;
+  // An empty value means "not supplied", not "clear it". The server re-registers
+  // on every connection with whatever it can autodetect, and must never wipe the
+  // ticket or summary an agent set with announce.
+  const blank = (v) => v === undefined || v === null || v === '';
+  const keep = (v, prev) => (blank(v) ? prev : v);
+
+  const fTicket = keep(ticket, existing && existing.ticket);
+  const fBranch = keep(branch, existing && existing.branch);
+  // A ticket outranks a branch, and an established label outranks an autodetected
+  // branch - otherwise reconnecting relabels an agent from AB-42 back to "main".
+  const lbl = keep(label, null) || fTicket || (existing && existing.label) || fBranch ||
+              (workdir || '').split('/').pop() || id;
 
   if (existing) {
     d.prepare(
       `UPDATE agents SET pid=?, label=?, ticket=?, branch=?, workdir=?, summary=?,
          status='active', last_seen=?, ended_at=NULL WHERE id=?`
-    ).run(pid ?? existing.pid, lbl, ticket ?? existing.ticket, branch ?? existing.branch,
-          workdir ?? existing.workdir, summary ?? existing.summary, t, id);
+    ).run(pid ?? existing.pid, lbl, fTicket ?? null, fBranch ?? null,
+          keep(workdir, existing.workdir), keep(summary, existing.summary), t, id);
   } else {
     d.prepare(
       `INSERT INTO agents (id,pid,label,ticket,branch,workdir,summary,status,started_at,last_seen)
        VALUES (?,?,?,?,?,?,?,'active',?,?)`
-    ).run(id, pid ?? null, lbl, ticket ?? null, branch ?? null, workdir ?? null,
-          summary ?? null, t, t);
+    ).run(id, pid ?? null, lbl, fTicket ?? null, fBranch ?? null, keep(workdir, null),
+          keep(summary, null), t, t);
     logEvent(id, 'announce', ticket || branch || '');
   }
   return d.prepare('SELECT * FROM agents WHERE id = ?').get(id);
@@ -437,7 +473,7 @@ export function retractFinding({ agentId, id, reason }) {
   d.prepare('UPDATE findings SET retired_at=?, retired_by=?, retired_reason=? WHERE id=?')
     .run(now(), agentId ?? null, reason ?? null, id);
   logEvent(agentId, 'retract', `#${id} ${reason || ''}`);
-  return { ok: true, row, wasMine: row.agent_id === agentId };
+  return { ok: true, row, wasMine: row.agent_id === agentId, sameActor: sameActor(row.agent_id, agentId) };
 }
 
 /** Correct a finding in place - downgrade its severity, fix stale wording, retime it. */
@@ -456,7 +492,8 @@ export function amendFinding({ agentId, id, title, body, tags, severity, ttl }) 
     .run(title ?? row.title, body === undefined ? row.body : body, tagStr,
          severity ?? row.severity, expires, t, id);
   logEvent(agentId, 'amend', `#${id}${severity && severity !== row.severity ? ` ${row.severity}->${severity}` : ''}`);
-  return { ok: true, before: row, after: d.prepare('SELECT * FROM findings WHERE id=?').get(id), wasMine: row.agent_id === agentId };
+  return { ok: true, before: row, after: d.prepare('SELECT * FROM findings WHERE id=?').get(id),
+           wasMine: row.agent_id === agentId, sameActor: sameActor(row.agent_id, agentId) };
 }
 
 export function findings({ tags, query, severity, since, limit = 10, includeRetired = false } = {}) {

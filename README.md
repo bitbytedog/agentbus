@@ -118,6 +118,16 @@ locks the whole subtree, so a lease on `lab` blocks `lab/bench-3`, while
 `lab/bench-3` and `lab/bench-4` are independent. `shared` mode lets read-only
 users coexist; `exclusive` (the default) excludes everyone.
 
+### Attribution is per-worker, not per-session
+
+An agent id is per-session, so restarting produces a new one. For attribution
+that is wrong: retracting your own finding after a restart used to read as
+touching someone else's, and the audit log misattributed it. Behind the session
+ids there is an **actor** — the same work, in the same place, across restarts —
+keyed on working directory plus ticket. Retract and amend report "posted by you in
+an earlier session" when the actor matches, and still flag a genuinely different
+worker.
+
 ### Two kinds of hold, two ways to give them back
 
 `release` hands back a **lease** on a shared resource; `unclaim` hands back a
@@ -262,15 +272,60 @@ hooks, which the harness runs whether or not Claude remembers to:
   different session (above).
 - **`SessionEnd`** — releases everything the session held.
 
+### Guards match invocations, not text
+
+A guard pattern is matched against the command line, so writing a file that
+merely *mentions* a guarded command used to trip the guard — a heredoc whose test
+fixtures contained the strings `terraform plan` and `terraform apply` was blocked
+as "touches the shared resource infra/terraform", having run no terraform at all.
+
+Two things are provably not invocations and are removed before matching:
+
+- **heredoc bodies**, which are a data channel — unless fed to something that
+  executes its stdin (`bash`, `ssh`, `sudo`, `python`, `kubectl`…), in which case
+  the body is kept and still guarded;
+- **the arguments of `echo` and `printf`**, which never execute their arguments —
+  unless piped onward into something that might.
+
+Anything unparseable is left untouched: an unterminated heredoc strips nothing.
+
+**Quoted content is deliberately not removed.** It looks like the same class of
+problem, but `kubectl -n "prod" get pods` is a real invocation whose guarded value
+sits *inside* the quotes. Stripping quotes would silently unguard it. A spurious
+block is a nuisance; an unguarded prod change is the thing this tool exists to
+prevent, and that asymmetry decides every judgement call here.
+
+A rule can still fire on text it shouldn't, so the block **names what matched** —
+which is what makes a false positive obvious rather than mysterious — and
+`agentbus check` lets you test a command without running it:
+
+```bash
+$ agentbus check 'cat > t.sh <<EOF
+terraform apply
+EOF'
+Executable part considered (heredoc bodies and echo/printf payloads removed):
+  | cat > t.sh <<EOF
+  | EOF
+
+No guard rule matches. This command would not be blocked.
+```
+
+A command touching two guarded resources requires **both** leases; previously
+only the first rule to match was enforced, so the second resource went unguarded.
+
 What a blocked agent sees:
 
 ```
-[agentbus] BLOCKED: this command needs the shared resource "lab/bench-3",
-which another agent is using:
+[agentbus] BLOCKED. This command needs shared resource(s) another agent is using:
+  "lab/bench-3" — matched "ssh lab-bench-3"
   lab/bench-3 held by AB-1501 (a9f01), frees in ~18m - reflashing after firmware bump
 Do not run this now and do not try to work around it. Either work on something
 else and retry later, or call the agentbus "acquire" tool to join the queue.
 ```
+
+When nobody holds it, the message adds that if the matched text is not an actual
+invocation the agent should neither disguise it nor take a lease it has no use
+for, but report it so the pattern can be tightened.
 
 ### Can agents extend the guard rules?
 
@@ -283,6 +338,11 @@ regex applied to every Bash command in the fleet, so it can wedge a dozen
 sessions at once and keep doing it. And a blocked agent has a direct incentive to
 edit the thing blocking it — letting the constrained edit the constraint is not a
 boundary at all.
+
+Placeholders use the same notation `resources` displays: write `lab/<name>` or
+`lab/{1}` — both are accepted and normalise to the same rule, since `{1}` refers
+to the first capture group of your pattern. A placeholder with no matching group
+is rejected with that explanation rather than a bare syntax complaint.
 
 Proposals are validated before they reach your queue, and rejected outright if
 the pattern does not compile, does not match the agent's own worked example,
@@ -340,6 +400,7 @@ agentbus post "staging redis OOMing" --severity blocker --tags staging,redis --t
 agentbus retract 31             # withdraw a finding that is no longer true
 agentbus amend 29 --severity info --title "flaky test now quarantined"
 agentbus resources              # canonical guarded names
+agentbus check 'terraform apply' # would this be blocked, and why?
 agentbus proposals              # rules agents have suggested, awaiting your review
 agentbus events                 # audit trail of who took what, when
 agentbus gc                     # reap expired rows and dead agents
@@ -365,10 +426,10 @@ advisory locks alone are not enough for the operations that hurt.
 npm test
 ```
 
-182 assertions across two suites, driving the real JSON-RPC protocol over stdio
+223 assertions across two suites, driving the real JSON-RPC protocol over stdio
 and the real hook entrypoints.
 
-`test/smoke.sh` (148) covers multiple simulated agents contending over leases,
+`test/smoke.sh` (189) covers multiple simulated agents contending over leases,
 subtree locking, shared mode, TTL expiry, path-claim overlap, guard-rule
 matching, hook blocking, claim/unclaim round-trips, and twelve concurrent server
 processes writing at once. It also pins down claim-overlap semantics directly:
@@ -378,7 +439,14 @@ validity is pinned the same way, including that two namespaces sharing a value
 (`k8s/staging` and `db/staging`) must never be suggested for one another, and
 that a bad guess in the history cannot become the next agent's suggestion. The
 proposal path asserts that a pending rule enforces nothing, that promoting it
-then genuinely blocks, and that holding the resource unblocks it again.
+then genuinely blocks, and that holding the resource unblocks it again. Guard
+matching is pinned in both directions at once: nineteen cases covering heredocs,
+`echo`/`printf`, pipes into interpreters, quoted guarded values and multi-resource
+commands, where a false negative would mean an unguarded production change.
+
+Every behaviour above is mutation-checked — disabling the heredoc handling, the
+interpreter exception, multi-resource matching, the notation normalisation, the
+actor identity, or the re-registration guard each fails the suite.
 
 `test/relevance.sh` (34) is mostly about *not* firing. It stands up a fleet of
 deliberately similar sessions — two of them on near-identical `token-refresh`

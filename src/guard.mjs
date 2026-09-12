@@ -16,9 +16,9 @@ export const DEFAULT_GUARD = {
     'Set enabled:false to disable a rule without deleting it.',
   rules: [
     { pattern: 'terraform\\s+(apply|destroy)', resource: 'infra/terraform', enabled: true },
-    { pattern: '\\bkubectl\\b[^\\n]*(?:\\s-n|\\s--namespace)[=\\s]+(prod|production|staging)\\b', resource: 'k8s/{1}', enabled: true },
+    { pattern: '\\bkubectl\\b[^\\n]*(?:\\s-n|\\s--namespace)[=\\s]+[\\x27"]?(prod|production|staging)\\b', resource: 'k8s/{1}', enabled: true },
     { pattern: '\\bhelm\\s+(?:install|upgrade|uninstall|rollback)\\b', resource: 'k8s/helm', enabled: true },
-    { pattern: '\\bssh\\s+(?:[\\w.-]+@)?(lab[\\w.-]*|bench[\\w.-]*)', resource: 'lab/{1}', enabled: true },
+    { pattern: '\\bssh\\s+[\\x27"]?(?:[\\w.-]+@)?(lab[\\w.-]*|bench[\\w.-]*)', resource: 'lab/{1}', enabled: true },
     { pattern: '\\bdocker\\s+compose\\b[^\\n]*\\b(up|down)\\b', resource: 'docker/compose', enabled: true },
     { pattern: '\\b(?:alembic|flyway|liquibase)\\b|\\bmigrate\\s+(?:up|down)\\b|\\b(?:rails|php artisan)\\s+(?:db:)?migrate\\b', resource: 'db/migrations', enabled: true },
     { pattern: '\\baz\\s+pipelines\\s+run\\b|\\bgh\\s+workflow\\s+run\\b', resource: 'ci/pipeline', enabled: true },
@@ -42,18 +42,147 @@ export function loadGuard() {
   return DEFAULT_GUARD;
 }
 
-export function matchGuard(command) {
+/* ---------- what part of a command line is actually executable ----------
+ * Guard patterns are matched against the whole command line, so writing a file
+ * that merely mentions "terraform apply" used to trip the terraform guard.
+ *
+ * Two things are provably not invocations and are removed before matching:
+ *   - heredoc bodies, which are a data channel, unless fed to something that
+ *     executes its stdin (bash, ssh, python, ...);
+ *   - the arguments of echo and printf, which never execute their arguments,
+ *     unless piped onward into something that might.
+ *
+ * Quoted content is deliberately NOT removed. It looks like the same class of
+ * problem but it is not: `kubectl -n "prod" get pods` is a real invocation whose
+ * guarded value sits inside the quotes, so stripping quotes would silently
+ * unguard it. A spurious block is a nuisance; an unguarded prod change is the
+ * thing this tool exists to prevent, so the asymmetry decides it.
+ */
+
+// Commands that may execute text handed to them on stdin or as arguments.
+const EXECUTES_INPUT = new Set([
+  'sh', 'bash', 'zsh', 'ksh', 'dash', 'ash', 'csh', 'tcsh', 'fish',
+  'ssh', 'sudo', 'doas', 'env', 'nohup', 'time', 'timeout', 'xargs', 'eval', 'source', '.',
+  'python', 'python2', 'python3', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua',
+  'psql', 'mysql', 'sqlite3', 'mongo', 'mongosh', 'redis-cli',
+  'kubectl', 'docker', 'podman', 'ansible', 'ansible-playbook', 'make', 'just', 'task',
+]);
+
+const SEPARATORS = [';', '&&', '||', '|', '&'];
+
+/** Split a command line into simple-command segments, respecting quotes. */
+function splitSegments(line) {
+  const segs = [];
+  let start = 0, q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = null; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '\\') { i++; continue; }
+    const sep = SEPARATORS.find((s) => line.startsWith(s, i));
+    if (sep) {
+      segs.push({ text: line.slice(start, i), sep });
+      i += sep.length - 1;
+      start = i + 1;
+    }
+  }
+  segs.push({ text: line.slice(start), sep: '' });
+  return segs;
+}
+
+/** First real word of a simple command, skipping env assignments and redirects. */
+function commandWord(segment) {
+  for (const t of String(segment).trim().split(/\s+/).filter(Boolean)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
+    if (/^[<>]/.test(t) || /^\d*[<>]/.test(t)) continue;
+    return t.replace(/^.*\//, '').replace(/^['"]|['"]$/g, '').toLowerCase();
+  }
+  return '';
+}
+
+/** Blank out the arguments of echo/printf that cannot reach an interpreter. */
+function blankDataEmitters(line) {
+  const segs = splitSegments(line);
+  return segs.map((seg, i) => {
+    const word = commandWord(seg.text);
+    if (word !== 'echo' && word !== 'printf') return seg.text + seg.sep;
+    // Piped onward, it could be executed by whatever receives it.
+    if (seg.sep === '|') return seg.text + seg.sep;
+    const at = seg.text.toLowerCase().indexOf(word);
+    const head = seg.text.slice(0, at + word.length);
+    const args = seg.text.slice(at + word.length);
+    // Keep redirections so the shape of the command survives; blank the payload.
+    return head + args.replace(/[^\s<>]/g, ' ') + seg.sep;
+  }).join('');
+}
+
+/** Heredoc operators opened on a line, with the command that will receive them. */
+function heredocOps(line) {
+  const ops = [];
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = null; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c !== '<' || line[i + 1] !== '<') continue;
+    if (line[i + 2] === '<') { i += 2; continue; } // <<< herestring, not a heredoc
+    const m = line.slice(i + 2).match(/^(-?)\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))/);
+    if (!m) continue;
+    const seg = splitSegments(line.slice(0, i)).pop();
+    ops.push({
+      delim: m[2] || m[3] || m[4],
+      indented: m[1] === '-',
+      receiver: commandWord(seg ? seg.text : ''),
+    });
+    i += 1 + m[0].length;
+  }
+  return ops;
+}
+
+/**
+ * The part of a command line that could actually invoke something.
+ * Errs towards keeping text: anything unparseable is returned untouched.
+ */
+export function executableText(command) {
+  const src = String(command ?? '');
+  const lines = src.split('\n');
+  const keep = lines.map(() => true);
+  let i = 0;
+  while (i < lines.length) {
+    const ops = heredocOps(lines[i]);
+    i++;
+    for (const op of ops) {
+      const isTerm = (l) => (op.indented ? l.trimStart() : l) === op.delim;
+      let j = i;
+      while (j < lines.length && !isTerm(lines[j])) j++;
+      // No terminator found: we have misread the line, so strip nothing at all.
+      if (j >= lines.length) return src;
+      if (!EXECUTES_INPUT.has(op.receiver)) for (let k = i; k < j; k++) keep[k] = false;
+      i = j + 1;
+    }
+  }
+  return lines.filter((_, k) => keep[k]).map(blankDataEmitters).join('\n');
+}
+
+/** Every guarded resource this command line touches, not just the first. */
+export function matchGuards(command) {
+  const text = executableText(command);
+  const hits = [];
   for (const r of loadGuard().rules || []) {
     if (r.enabled === false) continue;
     let re;
     try { re = new RegExp(r.pattern, 'i'); } catch { continue; }
-    const m = command.match(re);
-    if (m) {
-      const resource = String(r.resource).replace(/\{(\d+)\}/g, (_, i) => (m[+i] || 'unknown').toLowerCase());
-      return { resource, rule: r };
-    }
+    const m = text.match(re);
+    if (!m) continue;
+    const resource = String(r.resource).replace(/\{(\d+)\}/g, (_, i) => (m[+i] || 'unknown').toLowerCase());
+    if (!hits.some((h) => h.resource === resource)) hits.push({ resource, rule: r, matched: m[0].trim() });
   }
-  return null;
+  return hits;
+}
+
+export function matchGuard(command) {
+  return matchGuards(command)[0] || null;
 }
 
 
@@ -191,10 +320,22 @@ export const BENIGN_COMMANDS = [
   'terraform fmt', 'helm list', 'ssh --help', 'which node', 'mkdir -p build',
 ];
 
+/**
+ * `resources` displays placeholders as <name> and <prod|staging>, so agents
+ * naturally write that form. Internally a placeholder is a capture-group
+ * reference, {1}. Accept either and normalise, rather than rejecting the only
+ * notation the tool ever showed them.
+ */
+export function normalizeResourceTemplate(resource) {
+  let n = 0;
+  return String(resource || '').trim().toLowerCase()
+    .replace(/<[^<>]*>/g, () => `{${++n}}`);
+}
+
 export function validateProposal({ pattern, resource, example_command }) {
   const errors = [];
   const pat = String(pattern || '').trim();
-  const res = String(resource || '').trim().toLowerCase();
+  const res = normalizeResourceTemplate(resource);
   const example = String(example_command || '').trim();
 
   if (!pat) errors.push('pattern is required');
@@ -207,7 +348,17 @@ export function validateProposal({ pattern, resource, example_command }) {
     catch (e) { errors.push(`pattern is not a valid regex: ${e.message}`); }
   }
   if (res && !/^[a-z0-9][\w.-]*(?:\/[\w.{}-]+)*$/i.test(res)) {
-    errors.push('resource must be a hierarchical name like "lab/bench-3" or "k8s/{1}"');
+    errors.push('resource must be a hierarchical name like "lab/bench-3", or with a placeholder ' +
+                'as "k8s/{1}" or "k8s/<prod|staging>" — {1} refers to the first capture group of your pattern');
+  }
+  const holes = (res.match(/\{(\d+)\}/g) || []).map((h) => Number(h.slice(1, -1)));
+  if (holes.length) {
+    const groups = re ? captureBodies(pat).length : 0;
+    const over = holes.filter((h) => h > groups);
+    if (over.length) {
+      errors.push(`resource refers to ${over.map((h) => `{${h}}`).join(', ')} but your pattern has ` +
+                  `${groups} capture group${groups === 1 ? '' : 's'} — add a (group) to the pattern or use a fixed name`);
+    }
   }
   if (re && example && !re.test(example)) {
     errors.push(`pattern does not match your own example_command (${JSON.stringify(example)})`);

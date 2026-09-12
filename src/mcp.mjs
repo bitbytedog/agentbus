@@ -37,8 +37,8 @@ function ticketFromBranch(b) {
 function ensureRegistered() {
   const { branch } = gitInfo(cwd);
   return core.announce({
-    id: self.id, pid: self.pid, branch,
-    ticket: ticketFromBranch(branch), workdir: cwd,
+    id: self.id, pid: self.pid, branch: branch || undefined,
+    ticket: ticketFromBranch(branch) || undefined, workdir: cwd,
   });
 }
 
@@ -161,8 +161,11 @@ const TOOLS = [
         for (const p of pending.slice(0, 10)) lines.push(`  #${p.id} ${p.resource} <- /${p.pattern}/`);
       }
       lines.push('', 'Names are hierarchical; holding a parent locks the subtree. ' +
-        '<angle brackets> mark the part you fill in. Resources not listed here are free to invent, ' +
-        'but prefer an existing namespace so other agents recognise it.');
+        '<angle brackets> mark the part you fill in, so "k8s/<prod|production|staging>" means you ' +
+        'acquire "k8s/prod". When proposing a rule, that same placeholder is written "{1}" (a reference ' +
+        'to the first capture group of your pattern); the <angle> form is accepted there too. ' +
+        'Resources not listed here are free to invent, but prefer an existing namespace so other ' +
+        'agents recognise it.');
       return lines.join('\n');
     },
   },
@@ -272,7 +275,7 @@ const TOOLS = [
     inputSchema: S({
       example_command: str('A real command this should catch, e.g. "ssh vm-7 ./run.sh". Required, and the pattern must match it.'),
       pattern: str('JS regex, case-insensitive, matched against the whole command line. Make it specific: it must not match ordinary commands like "git status" or "terraform plan".'),
-      resource: str('The resource name to require, e.g. "lab/vm". Prefer an existing namespace - call "resources" first.'),
+      resource: str('The resource name to require, e.g. "lab/vm". For a name that varies, use a placeholder referring to a capture group in your pattern: either "lab/{1}" or the angle form "lab/<name>" that the resources tool displays — both are accepted. Prefer an existing namespace; call "resources" first.'),
       rationale: str('One or two lines: what collision or near miss you hit that this would have prevented.'),
     }, ['example_command', 'pattern', 'resource']),
     run(a) {
@@ -310,8 +313,10 @@ const TOOLS = [
       const agentId = me();
       const r = core.retractFinding({ agentId, id: a.id, reason: a.reason });
       if (!r.ok) return `Could not retract #${a.id}: ${r.why}.`;
-      return `Retracted #${a.id} ("${r.row.title}").` +
-        (r.wasMine ? '' : ` Note: that finding was posted by ${core.labelOf(r.row.agent_id)}, not you.`) +
+      const whose = r.wasMine ? ''
+        : r.sameActor ? ' It was posted by you in an earlier session.'
+        : ` Note: that finding was posted by ${core.labelOf(r.row.agent_id)} (${r.row.agent_id}), not you.`;
+      return `Retracted #${a.id} ("${r.row.title}").${whose}` +
         ' It no longer appears in the findings list.';
     },
   },
@@ -337,8 +342,10 @@ const TOOLS = [
       if (r.before.body !== r.after.body) bits.push('body');
       if (r.before.tags !== r.after.tags) bits.push('tags');
       if (r.before.expires_at !== r.after.expires_at) bits.push(`expiry now ${core.fmtDur(r.after.expires_at - Math.floor(Date.now() / 1000))} away`);
-      return `Amended #${a.id}${bits.length ? ': ' + bits.join(', ') : ' (no change)'}.` +
-        (r.wasMine ? '' : ` Note: that finding was posted by ${core.labelOf(r.before.agent_id)}, not you.`);
+      const whose = r.wasMine ? ''
+        : r.sameActor ? ' It was posted by you in an earlier session.'
+        : ` Note: that finding was posted by ${core.labelOf(r.before.agent_id)} (${r.before.agent_id}), not you.`;
+      return `Amended #${a.id}${bits.length ? ': ' + bits.join(', ') : ' (no change)'}.${whose}`;
     },
   },
   {
