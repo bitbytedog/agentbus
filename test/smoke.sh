@@ -25,7 +25,7 @@ has "$OUT" '"serverInfo"' "initialize returns serverInfo"
 OUT=$(printf '%s\n{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' "$init" | mcp alice)
 has "$OUT" '"acquire"' "tools/list advertises acquire"
 N=$(node -e 'let b="";process.stdin.on("data",d=>b+=d).on("end",()=>{for(const l of b.split("\n")){if(!l.trim())continue;const m=JSON.parse(l);if(m.id===1)console.log(m.result.tools.length)}})' <<<"$OUT")
-[ "$N" = "9" ] && ok "tools/list returns all 9 tools" || bad "tool count" "got $N"
+[ "$N" = "10" ] && ok "tools/list returns all 10 tools" || bad "tool count" "got $N"
 OUT=$(printf '%s\n{"jsonrpc":"2.0","id":9,"method":"nope/nope"}\n' "$init" | mcp alice)
 has "$OUT" '"code":-32601' "unknown method returns JSON-RPC error, does not crash"
 OUT=$(printf '%s\n{"jsonrpc":"2.0","id":8,"method":"ping"}\n' "$init" | mcp alice)
@@ -85,6 +85,65 @@ has "$OUT" "OVERLAP" "overlapping claim is flagged"
 OUT=$({ printf '%s\n' "$init"; call 1 claim_paths '{"globs":["src/billing/**"]}'; } | mcp bob | text 1)
 hasnt "$OUT" "OVERLAP" "disjoint claim is clean"
 
+echo; echo "== unclaim: giving claims back early =="
+{ printf '%s\n' "$init"; call 1 claim_paths '{"globs":["src/reports/**","docs/reports.md"],"purpose":"report rewrite"}'; } | mcp erin >/dev/null
+OUT=$({ printf '%s\n' "$init"; call 1 claim_paths '{"globs":["src/reports/pdf.ts"]}'; } | mcp frank | text 1)
+has "$OUT" "OVERLAP" "precondition: another agent's claim blocks the path"
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":["src/reports/**"]}'; } | mcp erin | text 1)
+has "$OUT" "Released claim on src/reports/**" "unclaim releases the claim"
+has "$OUT" "Still claimed by you: docs/reports.md" "unclaim reports what is still held"
+OUT=$({ printf '%s\n' "$init"; call 1 claim_paths '{"globs":["src/reports/csv.ts"]}'; } | mcp gina | text 1)
+hasnt "$OUT" "OVERLAP" "path covered only by the released glob is now free"
+
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":["src/nothing/**"]}'; } | mcp erin | text 1)
+has "$OUT" "You held no claim on src/nothing/**" "unclaiming something you never held says so"
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":["docs/reports.md/"]}'; } | mcp erin | text 1)
+has "$OUT" "Released claim on docs/reports.md" "forgiving about a trailing slash"
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":["*"]}'; } | mcp erin | text 1)
+has "$OUT" "no path claims" "unclaim * empties the agent's claims"
+
+{ printf '%s\n' "$init"; call 1 claim_paths '{"globs":["src/wide/**"]}'; } | mcp erin >/dev/null
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":["src/wide/inner/file.ts"]}'; } | mcp erin | text 1)
+has "$OUT" "Not released" "unclaiming one file inside a broader glob does not silently widen"
+has "$OUT" "broader than" "explains the broader glob it holds instead"
+has "$($BIN claims)" "src/wide/**" "the broader claim is genuinely still held"
+
+# Agents conflate leases and claims; each tool should redirect to the other.
+{ printf '%s\n' "$init"; call 1 acquire '{"resource":"lab/bench-9","ttl":"10m"}'; } | mcp erin >/dev/null
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":["lab/bench-9"]}'; } | mcp erin | text 1)
+has "$OUT" 'Use "release"' "unclaiming a leased resource redirects to release"
+OUT=$({ printf '%s\n' "$init"; call 1 release '{"resource":"lab/bench-9"}'; } | mcp erin | text 1)
+has "$OUT" 'call "unclaim"' "release reminds you of leftover path claims"
+{ printf '%s\n' "$init"; call 1 unclaim '{"globs":"*"}'; } | mcp erin >/dev/null
+OUT=$({ printf '%s\n' "$init"; call 1 unclaim '{"globs":"*"}'; } | mcp erin | text 1)
+has "$OUT" "You now hold no path claims" "unclaim is idempotent and accepts a bare string"
+
+OUT=$({ printf '%s\n' "$init"; printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'; } | mcp erin)
+has "$OUT" '"unclaim"' "unclaim is advertised in tools/list"
+
+echo; echo "== claim overlap logic =="
+node --input-type=module -e '
+import { claimsOverlap as o } from "./src/core.mjs";
+const cases = [
+  ["src/reports/csv.ts","src/reports/pdf.ts",false,"sibling files in one directory"],
+  ["src/reports/csv.ts","src/reports/csv.ts",true, "the same file"],
+  ["src/auth/login.ts","src/auth/**",        true, "file inside a claimed subtree"],
+  ["src/auth/**","src/auth/token/**",        true, "nested wildcard globs"],
+  ["src/auth/token/**","src/auth/oauth/**",  false,"sibling wildcard globs"],
+  ["src/**","src/anything/deep.ts",          true, "broad glob covers a deep file"],
+  ["docs/a.md","src/a.md",                   false,"same filename, different dirs"],
+  ["src/auth/**","src/billing/**",           false,"unrelated subtrees"],
+];
+let bad = 0;
+for (const [x, y, want, label] of cases) {
+  const got = o(x, y), sym = o(y, x);
+  const pass = got === want && sym === want;
+  console.log(`  ${pass ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} overlap: ${label}${sym !== got ? " (ASYMMETRIC)" : ""}`);
+  if (!pass) bad++;
+}
+process.exit(bad ? 1 : 0);
+' && PASS=$((PASS+8)) || FAIL=$((FAIL+1))
+
 echo; echo "== findings =="
 { printf '%s\n' "$init"; call 1 post_finding '{"title":"staging redis is OOMing","body":"restart pending","tags":["staging","redis"],"severity":"blocker","ttl":"2h"}'; } | mcp alice >/dev/null
 OUT=$({ printf '%s\n' "$init"; call 1 findings '{"tags":["redis"]}'; } | mcp bob | text 1)
@@ -133,6 +192,10 @@ OUT=$(hook pre-tool "$(printf '{"tool_name":"Edit","tool_input":{"file_path":"%s
 has "$OUT" "rc=0" "edit outside claimed paths passes"
 OUT=$(hook pre-tool "$(printf '{"tool_name":"Edit","tool_input":{"file_path":"/etc/hosts"},"cwd":"%s"}' "$PWD")")
 has "$OUT" "rc=0" "edit outside the repo is not our business"
+
+{ printf '%s\n' "$init"; call 1 unclaim '{"globs":["src/payments/**"]}'; } | mcp mallory >/dev/null
+OUT=$(hook pre-tool "$(printf '{"tool_name":"Edit","tool_input":{"file_path":"%s/src/payments/charge.ts"},"cwd":"%s"}' "$PWD" "$PWD")")
+has "$OUT" "rc=0" "after unclaim, the same edit is no longer blocked"
 
 OUT=$(hook session-end "{\"cwd\":\"$PWD\"}")
 has "$OUT" "rc=0" "session-end hook runs clean"

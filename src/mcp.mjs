@@ -108,14 +108,16 @@ const TOOLS = [
   {
     name: 'release',
     description:
-      'Release a lease you hold so waiting agents can proceed. Pass "*" to release everything. Call this as soon as you are finished with the resource — do not sit on a lease while you do unrelated work.',
+      'Release a lease on a shared resource so waiting agents can proceed. Pass "*" to release everything. Call this as soon as you are finished with the resource — do not sit on a lease while you do unrelated work. For file paths you claimed with claim_paths, use "unclaim" instead.',
     inputSchema: S({ resource: str('Resource path, or "*" for all of yours.') }, ['resource']),
     run(a) {
       const r = core.release({ agentId: me(), resource: a.resource });
       if (!r.length) return 'You held no matching lease.';
       const waiting = r.flatMap((res) => core.waitersFor(res)).filter((w) => w.agent_id !== self.id);
+      const claims = core.claimsOf(self.id);
       return `Released: ${r.join(', ')}` +
-        (waiting.length ? `\nHanded off to waiting agent(s): ${[...new Set(waiting.map((w) => core.labelOf(w.agent_id)))].join(', ')}` : '');
+        (waiting.length ? `\nHanded off to waiting agent(s): ${[...new Set(waiting.map((w) => core.labelOf(w.agent_id)))].join(', ')}` : '') +
+        (claims.length ? `\nYou still hold path claims on ${claims.map((c) => c.glob).join(', ')} — call "unclaim" if you are done editing them.` : '');
     },
   },
   {
@@ -127,7 +129,7 @@ const TOOLS = [
   {
     name: 'claim_paths',
     description:
-      'Claim the files or directories you are about to edit, as globs (e.g. "src/auth/**"). Warns you if another agent has already claimed overlapping paths. This is how you avoid two sessions editing the same code and clobbering each other.',
+      'Claim the files or directories you are about to edit, as globs (e.g. "src/auth/**"). Warns you if another agent has already claimed overlapping paths. This is how you avoid two sessions editing the same code and clobbering each other. Call "unclaim" as soon as you are done with those files rather than letting the claim expire.',
     inputSchema: S({
       globs: { type: 'array', items: { type: 'string' }, description: 'Repo-relative globs, e.g. ["src/auth/**","docs/auth.md"].' },
       ttl: str('How long, e.g. "2h". Default 2h.'),
@@ -141,6 +143,44 @@ const TOOLS = [
         for (const c of r.conflicts) out.push(`  ${c.glob} overlaps ${c.their_glob} held by ${c.holder_label} (frees in ~${core.fmtDur(c.expires_in)})`);
       }
       return out.join('\n');
+    },
+  },
+  {
+    name: 'unclaim',
+    description:
+      'Give back path claims as soon as you have finished editing those files, so other agents are free to work on them. Pass "*" to release all of your claims. Do this the moment the edits are done — do not hold claims until they expire, and do not hold them while you wait on a build, a review or the user. For shared resources like lab hardware or deploy targets, use "release" instead.',
+    inputSchema: S({
+      globs: {
+        oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'string' }],
+        description: 'The globs to give back, exactly as you claimed them, or "*" for all of yours.',
+      },
+    }, ['globs']),
+    run(a) {
+      const agentId = me();
+      const r = core.unclaim({ agentId, globs: a.globs });
+      const lines = [];
+      if (r.released.length) {
+        lines.push(`Released claim on ${r.released.join(', ')}. Other agents may now edit those paths.`);
+      }
+      for (const c of r.covered) {
+        lines.push(`Not released: you claimed ${c.held.join(', ')}, which is broader than ${c.asked}. ` +
+                   `Unclaim the whole glob if you are done with it, or leave it if you are still editing elsewhere under it.`);
+      }
+      if (r.notHeld.length) {
+        // An agent asking to unclaim a resource name has confused the two concepts.
+        const asLease = core.liveLeases().filter(
+          (l) => l.agent_id === agentId && r.notHeld.some((g) => core.resourceConflicts(core.normResource(g), l.resource))
+        );
+        if (asLease.length) {
+          lines.push(`You hold no such path claim, but you do hold a lease on ${asLease.map((l) => l.resource).join(', ')}. ` +
+                     `Use "release" for shared resources; "unclaim" is only for file paths.`);
+        } else {
+          lines.push(`You held no claim on ${r.notHeld.join(', ')}.`);
+        }
+      }
+      const left = core.claimsOf(agentId);
+      lines.push(left.length ? `Still claimed by you: ${left.map((c) => c.glob).join(', ')}` : 'You now hold no path claims.');
+      return lines.join('\n');
     },
   },
   {

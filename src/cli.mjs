@@ -382,7 +382,9 @@ const USAGE = `agentbus - a coordination bus for concurrent Claude Code sessions
   agentbus leases
   agentbus findings [--tags a,b] [--query s] [--severity blocker] [--limit 10]
   agentbus acquire <resource> [--ttl 30m] [--purpose "..."] [--mode exclusive|shared]
-  agentbus release <resource|*>
+  agentbus release <resource|*>       give back a shared-resource lease
+  agentbus claims                    path claims held across the fleet
+  agentbus unclaim <glob|*>          give back a path claim early
   agentbus post <title> [--body "..."] [--tags a,b] [--severity info|warn|blocker] [--ttl 6h]
   agentbus drop <finding-id>
   agentbus nudges --clear            reset "wrong session?" warnings for this session
@@ -441,6 +443,23 @@ export function main(argv) {
     case 'release': {
       const r = core.release({ agentId: agentId(), resource: pos[0] || '*' });
       return out(r.length ? `Released: ${r.join(', ')}` : 'No matching lease held.');
+    }
+    case 'claims': {
+      const t = now();
+      const rows = core.liveClaims();
+      return out(rows.length
+        ? rows.map((c) => ` ${c.glob}  ${core.labelOf(c.agent_id)}  exp ${core.fmtDur(c.expires_at - t)}` +
+            (c.purpose ? `  - ${c.purpose}` : '')).join('\n')
+        : 'No path claims.');
+    }
+    case 'unclaim': {
+      if (!pos.length) die('usage: agentbus unclaim <glob|*>');
+      const r = core.unclaim({ agentId: agentId(), globs: pos.length === 1 ? pos[0] : pos });
+      if (r.released.length) out(`Released claim on ${r.released.join(', ')}`);
+      for (const c of r.covered) out(`Not released: you hold the broader ${c.held.join(', ')} covering ${c.asked}`);
+      if (r.notHeld.length) out(`No claim held on ${r.notHeld.join(', ')}`);
+      if (!r.released.length && !r.covered.length && !r.notHeld.length) out('You hold no path claims.');
+      return;
     }
     case 'post': {
       if (!pos[0]) die('usage: agentbus post <title> [--body "..."] [--tags a,b] [--severity blocker]');

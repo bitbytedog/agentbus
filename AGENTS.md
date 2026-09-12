@@ -24,6 +24,9 @@ ticket. They share lab hardware, deploy targets, CI and databases. The
 **Before editing code**
 - Call `claim_paths` with the globs you are about to modify.
 - If it reports an overlap, coordinate rather than editing over someone.
+- Call `unclaim` as soon as those edits are done, so others can work on the
+  files. Do not hold a claim while you wait on a build, a review, or the user.
+  `unclaim "*"` gives back everything you hold.
 
 **Before debugging shared infrastructure**
 - Call `findings` first. Someone may already have diagnosed it and you would be

@@ -81,8 +81,9 @@ knows the protocol.
 | `status` | Roster, leases, path claims and blocker findings in one call |
 | `roster` | Who else is running and what they are on |
 | `acquire` | Take an advisory lease on a shared resource |
-| `renew` / `release` | Extend it, or hand it back |
+| `renew` / `release` | Extend a lease, or hand it back |
 | `claim_paths` | Claim the files you are about to edit, with overlap warnings |
+| `unclaim` | Give those paths back early, so others can edit them |
 | `post_finding` | Tell the fleet something it needs to know |
 | `findings` | Read what others have learned |
 
@@ -94,6 +95,24 @@ Plus a `whose` CLI command for asking which session a piece of text is really ab
 locks the whole subtree, so a lease on `lab` blocks `lab/bench-3`, while
 `lab/bench-3` and `lab/bench-4` are independent. `shared` mode lets read-only
 users coexist; `exclusive` (the default) excludes everyone.
+
+### Two kinds of hold, two ways to give them back
+
+`release` hands back a **lease** on a shared resource; `unclaim` hands back a
+**path claim** on files. Agents conflate them constantly, so each one detects the
+mistake and points at the other: `unclaim lab/bench-3` tells you to use `release`,
+and `release` reminds you if you still hold path claims. Both accept `"*"`.
+
+Neither is required — everything expires on its TTL and `SessionEnd` releases the
+lot — but giving things back early is the difference between a fleet that flows
+and one that waits on timeouts. The tool descriptions say so explicitly: release
+the moment you are done, not when you happen to remember, and never hold across
+a build, a review, or a wait on the user.
+
+`unclaim` is deliberately forgiving, because agents get their own globs slightly
+wrong. Trailing slashes are ignored. Asking to unclaim one file inside a broader
+glob you hold does **not** silently release the wider claim — it tells you which
+glob covers it and leaves the decision to you.
 
 ### `acquire` never blocks
 
@@ -220,7 +239,9 @@ agentbus watch                  # live-refreshing dashboard
 agentbus leases
 agentbus findings --severity blocker
 agentbus acquire lab/bench-3 --ttl 45m --purpose "firmware bringup"
-agentbus release lab/bench-3
+agentbus release lab/bench-3    # give back a lease
+agentbus claims                 # path claims across the fleet
+agentbus unclaim 'src/auth/**'  # give back a path claim early
 agentbus post "staging redis OOMing" --severity blocker --tags staging,redis --ttl 2h
 agentbus events                 # audit trail of who took what, when
 agentbus gc                     # reap expired rows and dead agents
@@ -246,12 +267,15 @@ advisory locks alone are not enough for the operations that hurt.
 npm test
 ```
 
-97 assertions across two suites, driving the real JSON-RPC protocol over stdio
+120 assertions across two suites, driving the real JSON-RPC protocol over stdio
 and the real hook entrypoints.
 
-`test/smoke.sh` (63) covers multiple simulated agents contending over leases,
+`test/smoke.sh` (86) covers multiple simulated agents contending over leases,
 subtree locking, shared mode, TTL expiry, path-claim overlap, guard-rule
-matching, hook blocking, and twelve concurrent server processes writing at once.
+matching, hook blocking, claim/unclaim round-trips, and twelve concurrent server
+processes writing at once. It also pins down claim-overlap semantics directly:
+two agents editing different files in the same directory must not be reported as
+conflicting, while a file inside a claimed subtree must be.
 
 `test/relevance.sh` (34) is mostly about *not* firing. It stands up a fleet of
 deliberately similar sessions — two of them on near-identical `token-refresh`

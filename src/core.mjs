@@ -269,6 +269,28 @@ export function globToRegex(glob) {
 }
 
 const literalPrefix = (glob) => String(glob).split(/[*?]/)[0].replace(/[^/]*$/, '');
+const hasWildcard = (g) => /[*?]/.test(String(g));
+
+/**
+ * Do two path claims contend? Exact glob-vs-glob overlap is undecidable in
+ * general, so this is deliberately approximate - but it must not flag two
+ * distinct concrete files just because they sit in the same directory, which is
+ * the common case of one agent editing src/x.ts while another edits src/y.ts.
+ * Directory-prefix containment therefore only counts between wildcard globs.
+ */
+export function claimsOverlap(g1, g2) {
+  const a = String(g1 || '').trim().replace(/\/+$/, '');
+  const b = String(g2 || '').trim().replace(/\/+$/, '');
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (hasWildcard(b) && globToRegex(b).test(a)) return true;
+  if (hasWildcard(a) && globToRegex(a).test(b)) return true;
+  if (hasWildcard(a) && hasWildcard(b)) {
+    const pa = literalPrefix(a), pb = literalPrefix(b);
+    if (pa && pb && pa !== pb && (pa.startsWith(pb) || pb.startsWith(pa))) return true;
+  }
+  return false;
+}
 
 export function liveClaims() {
   return db().prepare('SELECT * FROM claims WHERE expires_at > ?').all(now());
@@ -285,11 +307,9 @@ export function claimPaths({ agentId, globs, ttl, purpose }) {
   const conflicts = [];
   for (const g of list) {
     for (const o of others) {
-      const a = literalPrefix(g), b = literalPrefix(o.glob);
-      const overlap =
-        globToRegex(g).test(o.glob) || globToRegex(o.glob).test(g) ||
-        (a && b && (a.startsWith(b) || b.startsWith(a)));
-      if (overlap) conflicts.push({ glob: g, their_glob: o.glob, holder: o.agent_id, holder_label: labelOf(o.agent_id), expires_in: o.expires_at - t });
+      if (claimsOverlap(g, o.glob)) {
+        conflicts.push({ glob: g, their_glob: o.glob, holder: o.agent_id, holder_label: labelOf(o.agent_id), expires_in: o.expires_at - t });
+      }
     }
   }
 
@@ -301,6 +321,53 @@ export function claimPaths({ agentId, globs, ttl, purpose }) {
   }
   logEvent(agentId, 'claim', list.join(' '));
   return { claimed: list, expires_in: secs, conflicts };
+}
+
+const normGlob = (g) => String(g || '').trim().replace(/\/+$/, '');
+
+/**
+ * Give back path claims early. Accepts '*' for all of them.
+ * Agents get the glob slightly wrong constantly, so this is forgiving about
+ * trailing slashes, and when asked to unclaim a concrete file it reports the
+ * broader glob that covers it rather than silently releasing more than asked.
+ */
+export function unclaim({ agentId, globs }) {
+  const d = db();
+  const mine = d.prepare('SELECT * FROM claims WHERE agent_id=? AND expires_at > ?').all(agentId, now());
+
+  if (globs === '*' || globs === undefined || globs === null ||
+      (Array.isArray(globs) && globs.length === 1 && globs[0] === '*')) {
+    d.prepare('DELETE FROM claims WHERE agent_id=?').run(agentId);
+    const all = mine.map((c) => c.glob);
+    if (all.length) logEvent(agentId, 'unclaim', all.join(' '));
+    return { released: all, notHeld: [], covered: [] };
+  }
+
+  const asked = (Array.isArray(globs) ? globs : [globs]).map(normGlob).filter(Boolean);
+  if (!asked.length) throw new Error('globs is required (or "*" for all)');
+
+  const released = [], notHeld = [], covered = [];
+  for (const g of asked) {
+    const hit = mine.find((c) => normGlob(c.glob) === g);
+    if (hit) {
+      d.prepare('DELETE FROM claims WHERE agent_id=? AND glob=?').run(agentId, hit.glob);
+      released.push(hit.glob);
+      continue;
+    }
+    // Asked to unclaim something inside a broader glob they hold: say so rather
+    // than release the wider claim they did not ask about.
+    const wider = mine.filter((c) => globToRegex(c.glob).test(g)).map((c) => c.glob);
+    if (wider.length) covered.push({ asked: g, held: wider });
+    else notHeld.push(g);
+  }
+  if (released.length) logEvent(agentId, 'unclaim', released.join(' '));
+  return { released, notHeld, covered };
+}
+
+/** Path claims currently held by one agent. */
+export function claimsOf(agentId) {
+  return db().prepare('SELECT * FROM claims WHERE agent_id=? AND expires_at > ? ORDER BY claimed_at')
+    .all(agentId, now());
 }
 
 /** Which live claim (if any) held by someone else covers this concrete path. */
