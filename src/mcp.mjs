@@ -315,7 +315,7 @@ const TOOLS = [
       if (!r.ok) return `Could not retract #${a.id}: ${r.why}.`;
       const whose = r.wasMine ? ''
         : r.sameActor ? ' It was posted by you in an earlier session.'
-        : ` Note: that finding was posted by ${core.labelOf(r.row.agent_id)} (${r.row.agent_id}), not you.`;
+        : ` Note: that finding was posted by ${r.author.label} (${r.row.agent_id}), not you.`;
       return `Retracted #${a.id} ("${r.row.title}").${whose}` +
         ' It no longer appears in the findings list.';
     },
@@ -344,7 +344,7 @@ const TOOLS = [
       if (r.before.expires_at !== r.after.expires_at) bits.push(`expiry now ${core.fmtDur(r.after.expires_at - Math.floor(Date.now() / 1000))} away`);
       const whose = r.wasMine ? ''
         : r.sameActor ? ' It was posted by you in an earlier session.'
-        : ` Note: that finding was posted by ${core.labelOf(r.before.agent_id)} (${r.before.agent_id}), not you.`;
+        : ` Note: that finding was posted by ${r.author.label} (${r.before.agent_id}), not you.`;
       return `Amended #${a.id}${bits.length ? ': ' + bits.join(', ') : ' (no change)'}.${whose}`;
     },
   },

@@ -108,6 +108,23 @@ export function sameActor(a, b) {
   return !!ka && ka === kb;
 }
 
+/** The author of a finding as recorded when it was posted, not as it reads now. */
+export function findingAuthor(row) {
+  return {
+    label: row.author_label || labelOf(row.agent_id),
+    actor: row.actor || actorOf(row.agent_id),
+    agent_id: row.agent_id,
+  };
+}
+
+/** Was this finding posted by the same worker as `agentId`, across restarts? */
+export function findingIsMine(row, agentId) {
+  if (row.agent_id === agentId) return { mine: true, sameActor: true };
+  const stored = row.actor || actorOf(row.agent_id);
+  const mine = actorOf(agentId);
+  return { mine: false, sameActor: !!stored && !!mine && stored === mine };
+}
+
 /* ---------- agents ---------- */
 
 export function announce({ id, pid, ticket, branch, workdir, summary, label }) {
@@ -122,22 +139,26 @@ export function announce({ id, pid, ticket, branch, workdir, summary, label }) {
 
   const fTicket = keep(ticket, existing && existing.ticket);
   const fBranch = keep(branch, existing && existing.branch);
-  // A ticket outranks a branch, and an established label outranks an autodetected
-  // branch - otherwise reconnecting relabels an agent from AB-42 back to "main".
-  const lbl = keep(label, null) || fTicket || (existing && existing.label) || fBranch ||
+  // Precedence: a label the agent chose, then one it chose earlier, then the
+  // ticket, then whatever we had guessed before, then the branch. Without the
+  // second step a reconnect overwrites a deliberate label with the ticket.
+  const chosen = keep(label, null);
+  const priorChosen = existing && existing.label_explicit ? existing.label : null;
+  const lbl = chosen || priorChosen || fTicket || (existing && existing.label) || fBranch ||
               (workdir || '').split('/').pop() || id;
+  const explicit = chosen ? 1 : (existing && existing.label_explicit) || 0;
 
   if (existing) {
     d.prepare(
-      `UPDATE agents SET pid=?, label=?, ticket=?, branch=?, workdir=?, summary=?,
+      `UPDATE agents SET pid=?, label=?, label_explicit=?, ticket=?, branch=?, workdir=?, summary=?,
          status='active', last_seen=?, ended_at=NULL WHERE id=?`
-    ).run(pid ?? existing.pid, lbl, fTicket ?? null, fBranch ?? null,
+    ).run(pid ?? existing.pid, lbl, explicit, fTicket ?? null, fBranch ?? null,
           keep(workdir, existing.workdir), keep(summary, existing.summary), t, id);
   } else {
     d.prepare(
-      `INSERT INTO agents (id,pid,label,ticket,branch,workdir,summary,status,started_at,last_seen)
-       VALUES (?,?,?,?,?,?,?,'active',?,?)`
-    ).run(id, pid ?? null, lbl, fTicket ?? null, fBranch ?? null, keep(workdir, null),
+      `INSERT INTO agents (id,pid,label,label_explicit,ticket,branch,workdir,summary,status,started_at,last_seen)
+       VALUES (?,?,?,?,?,?,?,?,'active',?,?)`
+    ).run(id, pid ?? null, lbl, explicit, fTicket ?? null, fBranch ?? null, keep(workdir, null),
           keep(summary, null), t, t);
     logEvent(id, 'announce', ticket || branch || '');
   }
@@ -439,10 +460,14 @@ export function postFinding({ agentId, ticket, title, body, tags, severity = 'in
   const tagStr = (Array.isArray(tags) ? tags : String(tags || '').split(/[\s,]+/))
     .map((s) => String(s).trim().toLowerCase()).filter(Boolean).join(' ');
   const t = now();
+  // Snapshot who posted this, rather than resolving it later from a session
+  // record that may have been relabelled or ended by then.
+  const who = db().prepare('SELECT label, workdir, ticket, branch FROM agents WHERE id=?').get(agentId);
   const r = db().prepare(
-    `INSERT INTO findings (agent_id,ticket,title,body,tags,severity,created_at,expires_at)
-     VALUES (?,?,?,?,?,?,?,?)`
-  ).run(agentId ?? null, ticket ?? null, title, body ?? null, tagStr, severity, t, t + secs);
+    `INSERT INTO findings (agent_id,ticket,title,body,tags,severity,created_at,expires_at,author_label,actor)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`
+  ).run(agentId ?? null, ticket ?? null, title, body ?? null, tagStr, severity, t, t + secs,
+        who ? (who.label || null) : null, who ? actorKey(who) : null);
   const id = Number(r.lastInsertRowid);
 
   // Retiring what this replaces is the whole point of superseding: a stale
@@ -473,7 +498,8 @@ export function retractFinding({ agentId, id, reason }) {
   d.prepare('UPDATE findings SET retired_at=?, retired_by=?, retired_reason=? WHERE id=?')
     .run(now(), agentId ?? null, reason ?? null, id);
   logEvent(agentId, 'retract', `#${id} ${reason || ''}`);
-  return { ok: true, row, wasMine: row.agent_id === agentId, sameActor: sameActor(row.agent_id, agentId) };
+  const who = findingIsMine(row, agentId);
+  return { ok: true, row, author: findingAuthor(row), wasMine: who.mine, sameActor: who.sameActor };
 }
 
 /** Correct a finding in place - downgrade its severity, fix stale wording, retime it. */
@@ -492,8 +518,9 @@ export function amendFinding({ agentId, id, title, body, tags, severity, ttl }) 
     .run(title ?? row.title, body === undefined ? row.body : body, tagStr,
          severity ?? row.severity, expires, t, id);
   logEvent(agentId, 'amend', `#${id}${severity && severity !== row.severity ? ` ${row.severity}->${severity}` : ''}`);
+  const who = findingIsMine(row, agentId);
   return { ok: true, before: row, after: d.prepare('SELECT * FROM findings WHERE id=?').get(id),
-           wasMine: row.agent_id === agentId, sameActor: sameActor(row.agent_id, agentId) };
+           author: findingAuthor(row), wasMine: who.mine, sameActor: who.sameActor };
 }
 
 export function findings({ tags, query, severity, since, limit = 10, includeRetired = false } = {}) {

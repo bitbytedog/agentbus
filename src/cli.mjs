@@ -7,7 +7,7 @@ import { db, now, BUS_HOME, DB_PATH } from './db.mjs';
 import { fmtRoster, fmtLeases, fmtFindings } from './fmt.mjs';
 import { whoseTask, explainReasons } from './relevance.mjs';
 import { GUARD_PATH, DEFAULT_GUARD, loadGuard, matchGuard, matchGuards, executableText, guardedResources, describeResource,
-         validateProposal, appendRule } from './guard.mjs';
+         validateProposal, appendRule, auditRule, probeBypass } from './guard.mjs';
 
 const out = (s) => process.stdout.write(s + '\n');
 const die = (s, code = 1) => { process.stderr.write(s + '\n'); process.exit(code); };
@@ -279,7 +279,19 @@ function cmdDoctor() {
   const pending = core.proposals({ status: 'pending' });
   if (pending.length) out(`proposals  ${pending.length} awaiting review (agentbus proposals)`);
   out(`guard rules ${rules.length} enabled:`);
-  for (const r of rules) out(`  ${describeResource(r)}  <-  /${r.pattern}/i`);
+  let weak = 0;
+  for (const r of rules) {
+    out(`  ${describeResource(r)}  <-  /${r.pattern}/i`);
+    for (const w of auditRule(r)) { out(`      \x1b[33mWEAK\x1b[0m ${w}`); weak++; }
+  }
+  if (weak) {
+    out(`\n${weak} rule(s) look bypassable. A rule that can be stepped around is worse than`);
+    out('no rule: the command runs and the fleet view shows no lease held.');
+    const shipped = new Map(DEFAULT_GUARD.rules.map((r) => [r.resource, r.pattern]));
+    if (rules.some((r) => shipped.get(r.resource) && shipped.get(r.resource) !== r.pattern)) {
+      out('Some are outdated copies of shipped rules: run "agentbus rules --upgrade".');
+    }
+  }
 }
 
 const settingsBlock = (binPath) => ({
@@ -355,6 +367,7 @@ const USAGE = `agentbus - a coordination bus for concurrent Claude Code sessions
   agentbus retract <finding-id> [--reason "..."]    withdraw a finding
   agentbus amend <finding-id> [--severity info|warn|blocker] [--title ...] [--ttl 2h]
   agentbus check '<command>'          would this command be blocked, and why?
+  agentbus rules [--upgrade]         compare your guard.json against the shipped rules
   agentbus resources                 canonical names of guarded shared resources
   agentbus proposals [--all]         guard rules agents have proposed (not enforced)
   agentbus proposals --accept <id>   promote a proposal into guard.json
@@ -462,6 +475,45 @@ export function main(argv) {
     case 'nudges':
       if (flags.clear) { core.clearNudges(agentId()); return out('Cleared.'); }
       return out('Use --clear to reset warnings for this session.');
+    case 'rules': {
+      // A guard.json written by an earlier install keeps its old patterns, so a
+      // fix to the shipped rules never reaches it unless we say so explicitly.
+      const cfg = existsSync(GUARD_PATH) ? JSON.parse(readFileSync(GUARD_PATH, 'utf8')) : null;
+      if (!cfg) return out(`No ${GUARD_PATH} yet — the built-in rules are already current.`);
+      const shipped = new Map(DEFAULT_GUARD.rules.map((r) => [r.resource, r.pattern]));
+      const stale = (cfg.rules || [])
+        .map((r, i) => ({ i, r, want: shipped.get(r.resource) }))
+        .filter(({ r, want }) => want && want !== r.pattern);
+
+      if (!stale.length) {
+        const weak = (cfg.rules || []).filter((r) => r.enabled !== false && auditRule(r).length);
+        if (weak.length) {
+          out(`${weak.length} custom rule(s) look bypassable; agentbus doctor shows which.`);
+          out('They are yours to edit — this command only updates rules that ship with agentbus.');
+          return;
+        }
+        return out('All shipped rules in your guard.json are up to date.');
+      }
+
+      out(`${stale.length} shipped rule(s) in ${GUARD_PATH} differ from the current version:\n`);
+      for (const { r, want } of stale) {
+        out(`  ${r.resource}`);
+        out(`    yours   /${r.pattern}/i`);
+        out(`    current /${want}/i`);
+        for (const w of auditRule(r)) out(`    \x1b[33mWEAK\x1b[0m ${w}`);
+        out('');
+      }
+      if (!flags.upgrade) {
+        return out('Run "agentbus rules --upgrade" to replace them. Custom rules are left alone.');
+      }
+      const bak = `${GUARD_PATH}.backup-${Date.now()}`;
+      copyFileSync(GUARD_PATH, bak);
+      for (const { i, want } of stale) cfg.rules[i] = { ...cfg.rules[i], pattern: want };
+      writeFileSync(GUARD_PATH, JSON.stringify(cfg, null, 2));
+      out(`Backed up ${GUARD_PATH} -> ${bak}`);
+      out(`Upgraded ${stale.length} rule(s). Takes effect on the next guarded command.`);
+      return;
+    }
     case 'check': {
       const cmd = pos.join(' ');
       if (!cmd) die('usage: agentbus check \'<shell command>\'');
@@ -534,6 +586,7 @@ export function main(argv) {
         out(`     from     ${core.labelOf(p.agent_id)}${p.ticket ? ` (${p.ticket})` : ''}, ${core.fmtDur(now() - p.created_at)} ago`);
         if (p.rationale) out(`     why      ${p.rationale}`);
         if (!v.ok) out(`     WARNING  ${v.errors.join('; ')}`);
+        for (const w of auditRule(p)) out(`     WEAK     ${w}`);
         out('');
       }
       out('Accept with: agentbus proposals --accept <id>     Reject with: --reject <id> [--reason "..."]');

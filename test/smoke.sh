@@ -157,6 +157,100 @@ bad += t("ssh heredoc runs remotely", "ssh lab-1 <<\x27EOF\x27\nterraform apply\
 process.exit(bad ? 1 : 0);
 ' && PASS=$((PASS+19)) || FAIL=$((FAIL+1))
 
+echo; echo "== guard rules must not be bypassable by a global flag =="
+node --input-type=module -e '
+import { matchGuards, auditRule, probeBypass, loadGuard, bypassVariants } from "./src/guard.mjs";
+let bad = 0;
+const pair = (label, plain, variant) => {
+  const a = matchGuards(plain).map((h) => h.resource);
+  const b = matchGuards(variant).map((h) => h.resource);
+  const ok = a.length > 0 && JSON.stringify(a) === JSON.stringify(b);
+  console.log(`  ${ok ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} ${label}` + (ok ? "" : `  [${a}] vs [${b}]`));
+  if (!ok) bad++;
+};
+// The reported case, and the same class across every shipped rule.
+pair("terraform -chdir=DIR apply",   "terraform apply", "terraform -chdir=/some/dir apply");
+pair("terraform -no-color destroy",  "terraform destroy", "terraform -no-color destroy");
+pair("helm with --kube-context",     "helm upgrade api ./c", "helm --kube-context=c upgrade api ./c");
+pair("ssh with -i identity",         "ssh lab-bench-3 ./f.sh", "ssh -i ~/.ssh/id lab-bench-3 ./f.sh");
+pair("docker with --context",        "docker compose up -d", "docker --context=r compose up -d");
+pair("migrate with -database",       "migrate up", "migrate -database postgres://x up");
+pair("az with --subscription",       "az pipelines run --id 5", "az --subscription s pipelines run --id 5");
+pair("kubectl -nprod shorthand",     "kubectl -n prod get pods", "kubectl -nprod get pods");
+pair("kubectl --namespace prod",     "kubectl -n prod get pods", "kubectl --namespace prod get po");
+// Newly guarded terraform subcommands that mutate shared state.
+for (const sub of ["import", "state", "taint", "untaint", "force-unlock", "refresh"]) {
+  const got = matchGuards(`terraform ${sub} foo`).map((h) => h.resource);
+  const ok = got.includes("infra/terraform");
+  console.log(`  ${ok ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} terraform ${sub} is guarded`);
+  if (!ok) bad++;
+}
+// No shipped rule may look bypassable, and the auditor must still detect one.
+for (const r of loadGuard().rules) {
+  const w = auditRule(r);
+  if (w.length) { console.log(`  \x1b[31mFAIL\x1b[0m shipped rule is weak: ${r.resource} — ${w[0]}`); bad++; }
+}
+const weak = auditRule({ pattern: "terraform\\s+(apply|destroy)", resource: "x" });
+console.log(`  ${weak.length ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} the auditor flags an adjacency-only rule`);
+if (!weak.length) bad++;
+const escapes = probeBypass("\\bpulumi\\s+(up)\\b", "pulumi up --yes");
+console.log(`  ${escapes.length ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} probeBypass finds the escaping variant`);
+if (!escapes.length) bad++;
+const none = probeBypass("\\bpulumi\\b[^\\n]*\\s(up)\\b", "pulumi up --yes");
+console.log(`  ${none.length === 0 ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} a flag-absorbing rule probes clean`);
+if (none.length) bad++;
+console.log(`  ${bypassVariants("terraform apply").length === 4 ? "\x1b[32mok\x1b[0m  " : "\x1b[31mFAIL\x1b[0m"} variants are generated for probing`);
+process.exit(bad ? 1 : 0);
+' && PASS=$((PASS+20)) || FAIL=$((FAIL+1))
+
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"pulumi up --yes","pattern":"\\bpulumi\\s+(up|destroy)\\b","resource":"infra/pulumi"}'; } | mcp alice | text 1)
+has "$OUT" "bypassable" "a bypassable proposal is refused"
+has "$OUT" "worse than no rule" "the refusal explains why that matters"
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"pulumi up --yes","pattern":"\\bpulumi\\b[^\\n]*\\s(up|destroy)\\b","resource":"infra/pulumi"}'; } | mcp alice | text 1)
+has "$OUT" "Queued proposal" "the flag-absorbing version is accepted"
+has "$($BIN doctor)" "guard rules" "doctor still renders with the audit in place"
+
+echo; echo "== an existing guard.json gets the fix too =="
+# A guard.json on disk keeps its old patterns, so the security fix must be
+# explicitly pullable rather than silently missing on every existing install.
+node -e '
+const fs = require("fs");
+fs.mkdirSync(process.env.AGENTBUS_HOME, { recursive: true });
+fs.writeFileSync(process.env.AGENTBUS_HOME + "/guard.json", JSON.stringify({ rules: [
+  { pattern: "terraform\\s+(apply|destroy)", resource: "infra/terraform", enabled: true },
+  { pattern: "\\bmyown\\b[^\\n]*\\sthing", resource: "custom/mine", enabled: true },
+]}, null, 2));'
+has "$($BIN check 'terraform -chdir=/x apply')" "No guard rule matches" "precondition: the stale rule is bypassable"
+OUT=$($BIN doctor)
+has "$OUT" "WEAK" "doctor flags the stale rule"
+has "$OUT" "rules --upgrade" "and points at the fix"
+OUT=$($BIN rules)
+has "$OUT" "differ from the current version" "rules reports the drift"
+hasnt "$OUT" "Upgraded" "and changes nothing without --upgrade"
+OUT=$($BIN rules --upgrade)
+has "$OUT" "Upgraded 1 rule" "upgrade replaces the stale shipped rule"
+has "$OUT" "Backed up" "after backing the file up"
+has "$($BIN check 'terraform -chdir=/x apply')" "infra/terraform" "the bypass is closed afterwards"
+has "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.env.AGENTBUS_HOME+"/guard.json","utf8")).rules.map(r=>r.resource).join(" "))')" \
+    "custom/mine" "a custom rule is left untouched"
+has "$($BIN rules)" "up to date" "a second run reports nothing to do"
+rm -f "$AGENTBUS_HOME/guard.json" "$AGENTBUS_HOME"/guard.json.backup-*
+
+echo; echo "== finding authorship is captured at post time =="
+{ printf '%s\n' "$init"; call 1 announce '{"ticket":"AB-7000","label":"terraform-agents","summary":"tf"}'; } | mcp oldsess >/dev/null
+AID=$({ printf '%s\n' "$init"; call 1 post_finding '{"title":"unblocked -chdir apply is not permission","severity":"blocker","tags":["tf"]}'; } | mcp oldsess | text 1 | sed -n 's/.*finding #\([0-9]*\).*/\1/p')
+has "$($BIN findings --tags tf)" "terraform-agents" "the findings list shows the label the author announced"
+# Relabel that session the way a reconnect once did, then check the old finding.
+node --input-type=module -e '
+import * as core from "./src/core.mjs";
+core.announce({ id: "oldsess", pid: null, workdir: process.cwd(), label: "main" });
+' 
+has "$($BIN findings --tags tf)" "terraform-agents" "and keeps showing it after the session is relabelled"
+OUT=$({ printf '%s\n' "$init"; call 1 announce '{"ticket":"AB-8000","label":"someone-else"}'; } | mcp otherguy | text 1)
+OUT=$({ printf '%s\n' "$init"; call 1 retract_finding "{\"id\":$AID,\"reason\":\"x\"}"; } | mcp otherguy | text 1)
+has "$OUT" "terraform-agents" "attribution names the label recorded at post time"
+hasnt "$OUT" "posted by main" "not whatever the session record says now"
+
 echo; echo "== resource-name validity and suggestions =="
 node --input-type=module -e '
 import { writeFileSync, mkdirSync } from "node:fs";
@@ -293,7 +387,7 @@ has "$($BIN resources)" "GUARDED" "cli resources works"
 echo; echo "== guard-rule proposals: agents propose, humans promote =="
 ./bin/agentbus hook session-start <<<"{\"cwd\":\"$PWD\"}" >/dev/null 2>&1
 GUARDED_BEFORE=$($BIN resources)
-OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ssh vm-7 ./run.sh","pattern":"\\bssh\\s+vm-\\d+","resource":"lab/vm","rationale":"collided with another agent on vm-7"}'; } | mcp alice | text 1)
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ssh vm-7 ./run.sh","pattern":"\\bssh\\b[^\\n]*\\svm-\\d+","resource":"lab/vm","rationale":"collided with another agent on vm-7"}'; } | mcp alice | text 1)
 has "$OUT" "Queued proposal" "a well-formed proposal is queued"
 has "$OUT" "NOT enforced" "the agent is told it is not enforced"
 has "$OUT" "acquire" "the agent is told to coordinate by convention meanwhile"
@@ -328,7 +422,7 @@ has "$($BIN resources)" "lab/vm" "the promoted rule is now in the enforced names
 printf '{"tool_name":"Bash","tool_input":{"command":"ssh vm-9 ./run.sh"},"cwd":"%s"}' "$PWD" | node bin/agentbus hook pre-tool >/dev/null 2>&1
 RC=$?; [ "$RC" = "2" ] && ok "the promoted rule now actually blocks" || bad "post-accept enforcement" "rc=$RC"
 OUT=$($BIN proposals)
-has "$OUT" "No pending" "the accepted proposal leaves the queue"
+hasnt "$OUT" "#$PID [pending]" "the accepted proposal leaves the pending queue"
 OUT=$($BIN proposals --accept "$PID" 2>&1 || true)
 has "$OUT" "already accepted" "a proposal cannot be accepted twice"
 $BIN acquire lab/vm --ttl 5m >/dev/null
@@ -338,7 +432,7 @@ $BIN release lab/vm >/dev/null
 
 echo; echo "== proposal notation: the displayed form is accepted =="
 propose_res() {
-  { printf '%s\n' "$init"; call 1 propose_guard_rule "{\"example_command\":\"ssh node-7 ./run.sh\",\"pattern\":\"\\\\bssh\\\\s+(node-[0-9]+)\",\"resource\":\"$1\",\"rationale\":\"notation check\"}"; } | mcp erin | text 1
+  { printf '%s\n' "$init"; call 1 propose_guard_rule "{\"example_command\":\"ssh node-7 ./run.sh\",\"pattern\":\"\\\\bssh\\\\b[^\\\\n]*\\\\s(node-[0-9]+)\",\"resource\":\"$1\",\"rationale\":\"notation check\"}"; } | mcp erin | text 1
 }
 OUT=$(propose_res 'lab/<name>')
 has "$OUT" "Queued proposal" "the angle form shown by 'resources' is accepted when proposing"
@@ -346,7 +440,7 @@ OUT=$(propose_res 'lab/{1}')
 has "$OUT" "already queued" "the {1} form normalises to the same rule, so it dedupes"
 OUT=$(propose_res 'lab/fixed')
 has "$OUT" "Queued proposal" "a fixed name with no placeholder is accepted too"
-OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ssh node-8 ./run.sh","pattern":"\\bssh\\s+node-[0-9]+","resource":"lab/{1}"}'; } | mcp erin | text 1)
+OUT=$({ printf '%s\n' "$init"; call 1 propose_guard_rule '{"example_command":"ssh node-8 ./run.sh","pattern":"\\bssh\\b[^\\n]*\\snode-[0-9]+","resource":"lab/{1}"}'; } | mcp erin | text 1)
 has "$OUT" "capture group" "a placeholder with no matching capture group is explained, not just refused"
 OUT=$({ printf '%s\n' "$init"; call 1 resources '{}'; } | mcp erin | text 1)
 has "$OUT" 'written "{1}"' "the resources tool documents the proposal notation"
@@ -367,10 +461,16 @@ const check = (label, got, want) => {
 };
 check("ticket survives re-registration", r.ticket, "AB-42");
 check("summary survives re-registration", r.summary, "doing the thing");
-check("label survives re-registration", r.label, "AB-42");
+check("derived label follows the ticket", r.label, "AB-42");
+core.announce({ id: "re2", pid: null, workdir: "/w", branch: "main" });
+core.announce({ id: "re2", pid: null, workdir: "/w", ticket: "AB-42", label: "terraform-agents" });
+core.announce({ id: "re2", pid: null, workdir: "/w", branch: "main", ticket: "", summary: "" });
+const r2 = core.roster().find((a) => a.id === "re2");
+check("a chosen label survives re-registration", r2.label, "terraform-agents");
+check("and the ticket is still kept alongside it", r2.ticket, "AB-42");
 check("actor is stable across sessions", core.actorKey({ workdir: "/w", ticket: "AB-42" }), core.actorOf("re1"));
 process.exit(bad ? 1 : 0);
-' && PASS=$((PASS+4)) || FAIL=$((FAIL+1))
+' && PASS=$((PASS+6)) || FAIL=$((FAIL+1))
 
 echo; echo "== attribution survives a session restart =="
 # Same workdir and ticket, new session id: that is the same worker, not a stranger.

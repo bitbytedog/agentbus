@@ -9,19 +9,37 @@ import { BUS_HOME } from './db.mjs';
 
 export const GUARD_PATH = join(BUS_HOME, 'guard.json');
 
+/* Global flags may sit between a binary and its subcommand, so a rule that
+ * demands they be adjacent is trivially bypassed:
+ *   terraform apply                  -> blocked
+ *   terraform -chdir=/some/dir apply -> slipped through, unguarded
+ * FLAGS absorbs that gap. Every rule matching a subcommand must include it.
+ * The optional trailing value covers flags written with a space (-i key). */
+export const FLAGS = '(?:\\s+-\\S+(?:\\s+[^-\\s]\\S*)?)*';
+
 export const DEFAULT_GUARD = {
   _comment:
     'Bash commands matching `pattern` require an agentbus lease on `resource` before they run. ' +
-    '{1},{2}.. interpolate regex capture groups. Patterns are JS regex, case-insensitive. ' +
+    '{1},{2}.. interpolate regex capture groups. Patterns are JS regex, case-insensitive, and are ' +
+    'matched against the executable part of the command line (heredoc bodies and echo/printf ' +
+    'payloads are excluded). Keep the (?:\\s+-\\S+...)* fragment between a binary and its ' +
+    'subcommand, or a global flag will bypass the rule. Run `agentbus doctor` to audit for that. ' +
     'Set enabled:false to disable a rule without deleting it.',
   rules: [
-    { pattern: 'terraform\\s+(apply|destroy)', resource: 'infra/terraform', enabled: true },
-    { pattern: '\\bkubectl\\b[^\\n]*(?:\\s-n|\\s--namespace)[=\\s]+[\\x27"]?(prod|production|staging)\\b', resource: 'k8s/{1}', enabled: true },
-    { pattern: '\\bhelm\\s+(?:install|upgrade|uninstall|rollback)\\b', resource: 'k8s/helm', enabled: true },
-    { pattern: '\\bssh\\s+[\\x27"]?(?:[\\w.-]+@)?(lab[\\w.-]*|bench[\\w.-]*)', resource: 'lab/{1}', enabled: true },
-    { pattern: '\\bdocker\\s+compose\\b[^\\n]*\\b(up|down)\\b', resource: 'docker/compose', enabled: true },
-    { pattern: '\\b(?:alembic|flyway|liquibase)\\b|\\bmigrate\\s+(?:up|down)\\b|\\b(?:rails|php artisan)\\s+(?:db:)?migrate\\b', resource: 'db/migrations', enabled: true },
-    { pattern: '\\baz\\s+pipelines\\s+run\\b|\\bgh\\s+workflow\\s+run\\b', resource: 'ci/pipeline', enabled: true },
+    { pattern: `\\bterraform\\b${FLAGS}\\s+(apply|destroy|import|taint|untaint|state|force-unlock|refresh)\\b`,
+      resource: 'infra/terraform', enabled: true },
+    { pattern: `\\bkubectl\\b[^\\n]*(?:\\s-n\\s*=?\\s*|\\s--namespace\\s*=?\\s*)['"]?(prod|production|staging)\\b`,
+      resource: 'k8s/{1}', enabled: true },
+    { pattern: `\\bhelm\\b${FLAGS}\\s+(?:install|upgrade|uninstall|rollback)\\b`,
+      resource: 'k8s/helm', enabled: true },
+    { pattern: `\\bssh\\b${FLAGS}\\s+['"]?(?:[\\w.-]+@)?(lab[\\w.-]*|bench[\\w.-]*)`,
+      resource: 'lab/{1}', enabled: true },
+    { pattern: `\\bdocker\\b${FLAGS}\\s+compose\\b[^\\n]*\\b(up|down)\\b`,
+      resource: 'docker/compose', enabled: true },
+    { pattern: `\\b(?:alembic|flyway|liquibase)\\b|\\bmigrate\\b${FLAGS}\\s+(?:up|down)\\b|\\b(?:rails|php artisan)\\s+(?:db:)?migrate\\b`,
+      resource: 'db/migrations', enabled: true },
+    { pattern: `\\baz\\b${FLAGS}\\s+pipelines\\s+run\\b|\\bgh\\b${FLAGS}\\s+workflow\\s+run\\b`,
+      resource: 'ci/pipeline', enabled: true },
   ],
   nudge: {
     _comment:
@@ -332,6 +350,47 @@ export function normalizeResourceTemplate(resource) {
     .replace(/<[^<>]*>/g, () => `{${++n}}`);
 }
 
+/* ---------- bypass probing ----------
+ * A guard rule that can be stepped around is worse than no rule, because it
+ * produces false confidence: the fleet view shows no lease held and the command
+ * runs anyway. These checks exist so the flag-adjacency class cannot recur.
+ */
+
+/** Variants of a command that a correct rule must still catch. */
+export function bypassVariants(example) {
+  const t = String(example || '').trim();
+  const m = t.match(/^(\S+)\s+(.+)$/);
+  if (!m) return [];
+  const [, bin, rest] = m;
+  return [
+    { how: 'a global flag between the command and its subcommand', cmd: `${bin} -chdir=/tmp ${rest}` },
+    { how: 'a long flag with a separate value', cmd: `${bin} --profile zzz ${rest}` },
+    { how: 'two stacked global flags', cmd: `${bin} -no-color -chdir=/tmp ${rest}` },
+    { how: 'extra whitespace', cmd: `${bin}    ${rest}` },
+  ];
+}
+
+/** Which variants of `example` escape `pattern`. Precise: needs a real example. */
+export function probeBypass(pattern, example) {
+  let re;
+  try { re = new RegExp(pattern, 'i'); } catch { return []; }
+  if (!re.test(example)) return [];
+  return bypassVariants(example).filter((v) => !re.test(v.cmd));
+}
+
+/** Heuristic audit of a rule we have no example for. */
+export function auditRule(rule) {
+  const p = String(rule.pattern || '');
+  const absorbsFlags = p.includes('-\\S+') || p.includes('[^\\n]*') || p.includes('.*');
+  const demandsAdjacency = p.includes('\\s+(');
+  const warnings = [];
+  if (demandsAdjacency && !absorbsFlags) {
+    warnings.push('a global flag between the binary and its subcommand would bypass this ' +
+                  `(insert ${FLAGS} after the binary)`);
+  }
+  return warnings;
+}
+
 export function validateProposal({ pattern, resource, example_command }) {
   const errors = [];
   const pat = String(pattern || '').trim();
@@ -371,6 +430,19 @@ export function validateProposal({ pattern, resource, example_command }) {
       errors.push(
         `pattern is too broad: it also matches ordinary commands that must never be blocked ` +
         `(${caught.slice(0, 4).map((c) => JSON.stringify(c)).join(', ')}${caught.length > 4 ? ', ...' : ''})`
+      );
+    }
+  }
+
+  // A rule that a global flag walks straight past is not a guard.
+  if (re && example && re.test(example)) {
+    const escapes = probeBypass(pat, example);
+    if (escapes.length) {
+      errors.push(
+        `pattern is bypassable — it matches ${JSON.stringify(example)} but NOT ` +
+        escapes.map((v) => `${JSON.stringify(v.cmd)} (${v.how})`).join(', ') +
+        `. A rule that can be stepped around is worse than no rule. Insert ${FLAGS} ` +
+        `between the binary and its subcommand.`
       );
     }
   }

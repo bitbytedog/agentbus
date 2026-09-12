@@ -56,8 +56,9 @@ export function fmtFindings(rows) {
         f.supersedes && `replaces ${f.supersedes.split(' ').map((n) => '#' + n).join(' ')}`,
         f.amended_at && 'amended',
       ].filter(Boolean);
+      const by = f.author_label || f.ticket;
       const head = `${sev}#${f.id} ${f.title}  [${f.tags || '-'}] ${fmtDur(f.age)} ago` +
-        (f.ticket ? ` (${f.ticket})` : '') +
+        (by ? ` (${by})` : '') +
         (marks.length ? `  <${marks.join('; ')}>` : '');
       return f.body ? `${head}\n    ${String(f.body).replace(/\n/g, '\n    ')}` : head;
     })

@@ -61,6 +61,11 @@ ticket. They share lab hardware, deploy targets, CI and databases. The
 - It is a guess, not a verdict — but the other session may have uncommitted work
   in flight that you cannot see, so it is worth the one question.
 
+**If you find a guarded command that runs unblocked**
+- Report it with `post_finding` at severity `blocker` immediately, so nobody reads
+  the absence of a block as permission. Do not use the gap.
+- `agentbus check '<command>'` confirms whether a rule really covers it.
+
 **If a guard blocks a command that does not actually invoke the resource**
 - It can happen: a rule matches text your command merely contains — a fixture, a
   string in a file you are writing, a comment. The block message names exactly

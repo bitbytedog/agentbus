@@ -67,7 +67,12 @@ cd agentbus
 ./bin/agentbus doctor           # confirm
 ```
 
-Then restart your Claude sessions. To see what it would write without touching
+Then restart your Claude sessions.
+
+**Upgrading an existing install:** run `agentbus rules --upgrade` after pulling.
+Your `guard.json` keeps the patterns it was written with, so fixes to the shipped
+rules — including security fixes — do not reach it otherwise. `agentbus doctor`
+tells you if anything is stale. To see what it would write without touching
 anything: `./bin/agentbus install --print`. To reverse it: `./bin/agentbus uninstall`.
 
 Finally, append [`AGENTS.md`](AGENTS.md) to your `CLAUDE.md` so each session
@@ -117,6 +122,14 @@ it. These are cooperating agents, not adversaries.
 locks the whole subtree, so a lease on `lab` blocks `lab/bench-3`, while
 `lab/bench-3` and `lab/bench-4` are independent. `shared` mode lets read-only
 users coexist; `exclusive` (the default) excludes everyone.
+
+### Authorship is recorded, not recomputed
+
+The author of a finding is captured when it is posted. Resolving it later from the
+live session record meant an old finding rendered with whatever that session's
+label had since become — so a finding posted by `terraform-agents` could show up
+attributed to `main`, and to a different agent's work twice over once "not you"
+was added on top. The findings list now shows the recorded author too.
 
 ### Attribution is per-worker, not per-session
 
@@ -272,6 +285,48 @@ hooks, which the harness runs whether or not Claude remembers to:
   different session (above).
 - **`SessionEnd`** — releases everything the session held.
 
+### A rule that can be stepped around is worse than no rule
+
+Guard patterns that require a binary and its subcommand to be adjacent are
+trivially bypassed by a global flag:
+
+```
+terraform apply                    -> blocked
+terraform -chdir=/some/dir apply   -> ran, unguarded, no lease shown in the fleet view
+```
+
+That is the failure mode to fear here, because it produces false confidence:
+everything looks coordinated and isn't. When this was reported, **eight of nine**
+shipped rules had the same hole — `ssh -i key lab-bench-3`,
+`helm --kube-context=c upgrade`, `docker --context=r compose up`,
+`az --subscription s pipelines run`, and `kubectl -nprod` (attached shorthand) all
+walked straight through.
+
+All shipped rules now absorb that gap with a shared `FLAGS` fragment, and the
+terraform rule covers `import`, `state`, `taint`, `untaint`, `force-unlock` and
+`refresh` as well as `apply` and `destroy`.
+
+Three things keep the class from recurring:
+
+- **`propose_guard_rule` refuses a bypassable pattern.** It probes each proposal
+  with variants of the agent's own example — a global flag inserted, a long flag
+  with a separate value, stacked flags, extra whitespace — and rejects the rule if
+  any escape, naming which and how.
+- **`agentbus doctor` audits existing rules** and marks the weak ones.
+- **`agentbus rules --upgrade`** replaces outdated copies of shipped rules in your
+  `guard.json`, backing it up first and leaving custom rules alone. This matters:
+  `guard.json` on disk keeps whatever patterns it was written with, so a fix to
+  the built-in rules does **not** reach an existing install by itself.
+
+```
+$ agentbus doctor
+  infra/terraform  <-  /terraform\s+(apply|destroy)/i
+      WEAK a global flag between the binary and its subcommand would bypass this
+1 rule(s) look bypassable. A rule that can be stepped around is worse than
+no rule: the command runs and the fleet view shows no lease held.
+Some are outdated copies of shipped rules: run "agentbus rules --upgrade".
+```
+
 ### Guards match invocations, not text
 
 A guard pattern is matched against the command line, so writing a file that
@@ -401,6 +456,7 @@ agentbus retract 31             # withdraw a finding that is no longer true
 agentbus amend 29 --severity info --title "flaky test now quarantined"
 agentbus resources              # canonical guarded names
 agentbus check 'terraform apply' # would this be blocked, and why?
+agentbus rules --upgrade         # pull fixes to the shipped guard rules
 agentbus proposals              # rules agents have suggested, awaiting your review
 agentbus events                 # audit trail of who took what, when
 agentbus gc                     # reap expired rows and dead agents
@@ -426,10 +482,10 @@ advisory locks alone are not enough for the operations that hurt.
 npm test
 ```
 
-223 assertions across two suites, driving the real JSON-RPC protocol over stdio
+263 assertions across two suites, driving the real JSON-RPC protocol over stdio
 and the real hook entrypoints.
 
-`test/smoke.sh` (189) covers multiple simulated agents contending over leases,
+`test/smoke.sh` (229) covers multiple simulated agents contending over leases,
 subtree locking, shared mode, TTL expiry, path-claim overlap, guard-rule
 matching, hook blocking, claim/unclaim round-trips, and twelve concurrent server
 processes writing at once. It also pins down claim-overlap semantics directly:
@@ -444,9 +500,13 @@ matching is pinned in both directions at once: nineteen cases covering heredocs,
 `echo`/`printf`, pipes into interpreters, quoted guarded values and multi-resource
 commands, where a false negative would mean an unguarded production change.
 
-Every behaviour above is mutation-checked — disabling the heredoc handling, the
-interpreter exception, multi-resource matching, the notation normalisation, the
-actor identity, or the re-registration guard each fails the suite.
+Every shipped rule is asserted to catch its flag-inserted variant, so the bypass
+class cannot come back quietly.
+
+Every behaviour above is mutation-checked — emptying the `FLAGS` fragment,
+disabling the bypass probe, the heredoc handling, the interpreter exception,
+multi-resource matching, the notation normalisation, the actor identity, the
+author snapshot, or either re-registration guard each fails the suite.
 
 `test/relevance.sh` (34) is mostly about *not* firing. It stands up a fleet of
 deliberately similar sessions — two of them on near-identical `token-refresh`

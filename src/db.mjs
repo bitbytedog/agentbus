@@ -109,6 +109,10 @@ function ensureColumns(d, table, cols) {
 }
 
 function migrate(d) {
+  // Whether the label was set deliberately by the agent, or derived from a ticket
+  // or branch. Without this, a reconnect cannot tell a chosen label from a guess
+  // and overwrites it.
+  ensureColumns(d, 'agents', { label_explicit: 'INTEGER NOT NULL DEFAULT 0' });
   ensureColumns(d, 'findings', {
     retired_at: 'INTEGER',
     retired_by: 'TEXT',
@@ -116,6 +120,10 @@ function migrate(d) {
     superseded_by: 'INTEGER',
     supersedes: 'TEXT',
     amended_at: 'INTEGER',
+    // Captured at post time. Resolving the author from the live agents row made
+    // an old finding render with whatever that session's label had since become.
+    author_label: 'TEXT',
+    actor: 'TEXT',
   });
 }
 
